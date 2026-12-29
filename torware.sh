@@ -1,7 +1,7 @@
 #!/bin/bash
 #
 # ╔═════════════════════════════════════════════════════════ ╗
-# ║      🧅 TORWARE v1.1                                     ║
+# ║      🧅 TORWARE v1.2                                     ║
 # ║                                                          ║
 # ║  One-click setup for Tor Bridge/Relay nodes              ║
 # ║                                                          ║
@@ -23,9 +23,16 @@
 #   Exit Relay     - Final hop, higher risk (advanced users only)
 #
 
-set -eo pipefail
+# "set -e" is deliberately not used: this is an interactive program, and one
+# failed docker or curl call must not close the menu or dashboard. Steps that
+# matter check their own result.
 
 # Ensure consistent numeric formatting across locales
+# (LC_ALL would win over LC_NUMERIC, and "0,50" is not a number for Docker)
+if [ -n "$LC_ALL" ]; then
+    export LANG="$LC_ALL"
+    unset LC_ALL
+fi
 export LC_NUMERIC=C
 
 # Require bash 4.2+ (for associative arrays and declare -g)
@@ -40,22 +47,27 @@ fi
 
 # Global temp file tracking for cleanup
 _TMP_FILES=()
+_ALT_SCREEN=false
 _cleanup_tmp() {
+    local f
     for f in "${_TMP_FILES[@]}"; do
         rm -rf "$f" 2>/dev/null || true
     done
-    # Clean caches and CPU state for THIS process
-    rm -f "${TMPDIR:-/tmp}"/torware_cpu_state_$$ 2>/dev/null || true
-    rm -f "${TMPDIR:-/tmp}"/.tg_curl.* 2>/dev/null || true
-    rm -f "${TMPDIR:-/tmp}"/.tor_fp_cache_* 2>/dev/null || true
-    rm -f "${TMPDIR:-/tmp}"/.tor_cookie_cache_* 2>/dev/null || true
+    # Only remove what THIS process made: other torware processes share /tmp
+    rm -f "${TMPDIR:-/tmp}/torware_cpu_state_$$" 2>/dev/null || true
+    rm -rf "${TMPDIR:-/tmp}"/.tor_dash.$$.* "${TMPDIR:-/tmp}"/.tor_adv.$$.* "${TMPDIR:-/tmp}"/.tor_peers.$$.* 2>/dev/null || true
+    if [ "$_ALT_SCREEN" = "true" ]; then
+        printf '\033[?25h\033[?7h'
+        tput rmcup 2>/dev/null || true
+    fi
 }
 trap '_cleanup_tmp' EXIT
 
-VERSION="1.1"
-# Docker image tags — pinned to specific versions for reproducibility. Use :latest for auto-updates.
-BRIDGE_IMAGE="thetorproject/obfs4-bridge:0.24"
-RELAY_IMAGE="osminogin/tor-simple:0.4.9.5"
+VERSION="1.2"
+# Docker image tags. Tor and MTProxy are pinned for reproducibility; Snowflake follows
+# :latest because its broker protocol changes. "torware update" pulls and applies new images.
+BRIDGE_IMAGE="thetorproject/obfs4-bridge:0.26"
+RELAY_IMAGE="osminogin/tor-simple:0.4.9.18"
 SNOWFLAKE_IMAGE="thetorproject/snowflake-proxy:latest"
 INSTALL_DIR="${INSTALL_DIR:-/opt/torware}"
 
@@ -80,6 +92,9 @@ ORPORT_BASE=9001
 CONTROLPORT_BASE=9051
 PT_PORT_BASE=9100
 DATA_CAP_GB=0
+EXIT_POLICY="reduced"
+DOCKER_CPUS=""
+DOCKER_MEMORY=""
 
 # Snowflake proxy settings
 SNOWFLAKE_ENABLED="false"
@@ -105,10 +120,24 @@ UNBOUNDED_FREDDIE="https://freddie.iantem.io"
 UNBOUNDED_EGRESS="wss://unbounded.iantem.io"
 UNBOUNDED_TAG=""
 
+# WebTunnel bridge settings. The bridge is relay "webtunnel" for the functions that take a relay number.
+WEBTUNNEL_ENABLED="false"
+WEBTUNNEL_CONTAINER="torware-webtunnel"
+WEBTUNNEL_IMAGE="thetorproject/webtunnel-bridge:latest"
+WEBTUNNEL_WEB_CONTAINER="torware-web"
+WEBTUNNEL_WEB_IMAGE="caddy:2.11.9-alpine"
+WEBTUNNEL_DOMAIN=""
+WEBTUNNEL_PATH=""
+WEBTUNNEL_WEB="caddy"
+WEBTUNNEL_PORT=15000
+WEBTUNNEL_PUBLISH="true"
+WEBTUNNEL_CPUS="1"
+WEBTUNNEL_MEMORY="512m"
+
 # MTProxy (Telegram) settings
 MTPROXY_ENABLED="false"
 MTPROXY_CONTAINER="mtproxy"
-MTPROXY_IMAGE="nineseconds/mtg:2.1.7"
+MTPROXY_IMAGE="nineseconds/mtg:2.3.0"
 MTPROXY_PORT=8443
 MTPROXY_METRICS_PORT=3129
 MTPROXY_DOMAIN="cloudflare.com"
@@ -117,6 +146,17 @@ MTPROXY_CPUS="0.5"
 MTPROXY_MEMORY="128m"
 MTPROXY_CONCURRENCY=8192
 MTPROXY_BLOCKLIST_COUNTRIES=""
+
+# Telegram settings
+TELEGRAM_ENABLED="false"
+TELEGRAM_BOT_TOKEN=""
+TELEGRAM_CHAT_ID=""
+TELEGRAM_INTERVAL=6
+TELEGRAM_START_HOUR=0
+TELEGRAM_ALERTS_ENABLED="true"
+TELEGRAM_DAILY_SUMMARY="true"
+TELEGRAM_WEEKLY_SUMMARY="true"
+TELEGRAM_SERVER_LABEL=""
 
 #═══════════════════════════════════════════════════════════════════════
 # Centralized Configuration
@@ -144,6 +184,10 @@ declare -gA CONFIG=(
     [unbounded_enabled]="false"
     [unbounded_cpus]="0.5"
     [unbounded_memory]="256m"
+
+    # WebTunnel bridge
+    [webtunnel_enabled]="false"
+    [webtunnel_domain]=""
 
     # MTProxy (Telegram)
     [mtproxy_enabled]="false"
@@ -183,6 +227,8 @@ config_sync_from_globals() {
     CONFIG[snowflake_enabled]="${SNOWFLAKE_ENABLED:-false}"
     CONFIG[snowflake_count]="${SNOWFLAKE_COUNT:-1}"
     CONFIG[unbounded_enabled]="${UNBOUNDED_ENABLED:-false}"
+    CONFIG[webtunnel_enabled]="${WEBTUNNEL_ENABLED:-false}"
+    CONFIG[webtunnel_domain]="${WEBTUNNEL_DOMAIN:-}"
     CONFIG[mtproxy_enabled]="${MTPROXY_ENABLED:-false}"
     CONFIG[mtproxy_port]="${MTPROXY_PORT:-8443}"
     CONFIG[mtproxy_domain]="${MTPROXY_DOMAIN:-cloudflare.com}"
@@ -204,6 +250,8 @@ config_sync_to_globals() {
     SNOWFLAKE_ENABLED="${CONFIG[snowflake_enabled]}"
     SNOWFLAKE_COUNT="${CONFIG[snowflake_count]}"
     UNBOUNDED_ENABLED="${CONFIG[unbounded_enabled]}"
+    WEBTUNNEL_ENABLED="${CONFIG[webtunnel_enabled]}"
+    WEBTUNNEL_DOMAIN="${CONFIG[webtunnel_domain]}"
     MTPROXY_ENABLED="${CONFIG[mtproxy_enabled]}"
     MTPROXY_PORT="${CONFIG[mtproxy_port]}"
     MTPROXY_DOMAIN="${CONFIG[mtproxy_domain]}"
@@ -245,6 +293,7 @@ log_json() {
     msg="${msg//$'\n'/\\n}"
     msg="${msg//$'\r'/\\r}"
     msg="${msg//$'\t'/\\t}"
+    msg="${msg//[[:cntrl:]]/}"
     local json="{\"timestamp\":\"$ts\",\"level\":\"$level\",\"message\":\"$msg\"}"
 
     if [ -n "$LOG_FILE" ]; then
@@ -281,11 +330,11 @@ log_success() {
 }
 
 log_warn() {
-    log_json "WARN" "$1" || echo -e "${YELLOW}[!]${NC} $1" >&2
+    log_json "WARN" "$1" >&2 || echo -e "${YELLOW}[!]${NC} $1" >&2
 }
 
 log_error() {
-    log_json "ERROR" "$1" || echo -e "${RED}[✗]${NC} $1" >&2
+    log_json "ERROR" "$1" >&2 || echo -e "${RED}[✗]${NC} $1" >&2
 }
 
 check_root() {
@@ -297,7 +346,77 @@ check_root() {
 
 validate_port() {
     local port="$1"
-    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
+    # No leading zeros: bash arithmetic would read them as octal
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port" -le 65535 ]
+}
+
+# CPU limit: a number above 0 (Docker treats 0 as "unlimited")
+valid_cpus() {
+    [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3})?$ ]] && [[ "$1" =~ [1-9] ]]
+}
+
+# RAM limit: a number with m or g, at least 32m (Docker refuses tiny limits)
+valid_memory() {
+    [[ "$1" =~ ^([1-9][0-9]{0,5})([mMgG])$ ]] || return 1
+    [[ "${BASH_REMATCH[2]}" == [gG] ]] || [ "${BASH_REMATCH[1]}" -ge 32 ]
+}
+
+valid_domain() {
+    [ ${#1} -le 253 ] && [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && [[ "$1" == *.* ]]
+}
+
+# Docker refuses more CPUs than the machine has
+clamp_cpus() {
+    awk -v req="$1" -v cores="$(get_cpu_cores)" 'BEGIN{c=req+0; if(c>cores+0) c=cores+0; if(c<=0) c=0.5; if(c<0.01) c=0.01; printf "%.2f",c}'
+}
+
+port_in_use() {
+    ss -tln 2>/dev/null | grep -q ":$1 " || netstat -tln 2>/dev/null | grep -q ":$1 "
+}
+
+# Prints what Torware itself uses a port for; fails if it is free for other use
+torware_port_user() {
+    local port="$1" i
+    for i in $(seq 1 "${CONTAINER_COUNT:-1}"); do
+        [ "$port" = "$(get_container_orport "$i")" ] && { echo "relay $i ORPort"; return 0; }
+        [ "$port" = "$(get_container_controlport "$i")" ] && { echo "relay $i ControlPort"; return 0; }
+        if [ "$(get_container_relay_type "$i")" = "bridge" ] && [ "$port" = "$(get_container_ptport "$i")" ]; then
+            echo "relay $i obfs4 port"; return 0
+        fi
+    done
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+        case "$WEBTUNNEL_WEB:$port" in
+            caddy:80|caddy:443|own:"$WEBTUNNEL_PORT") echo "the WebTunnel bridge"; return 0 ;;
+        esac
+    fi
+    case "$port" in
+        9998|9999) echo "Snowflake metrics"; return 0 ;;
+        "${MTPROXY_METRICS_PORT:-3129}") echo "MTProxy metrics"; return 0 ;;
+    esac
+    return 1
+}
+
+has_systemd() {
+    command -v systemctl &>/dev/null && [ -d /run/systemd/system ]
+}
+
+container_running() {
+    [ "$(docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null)" = "running" ]
+}
+
+container_exists() {
+    docker container inspect "$1" &>/dev/null
+}
+
+# Some terminals have no terminfo entry on the server; never fail on that
+clear() {
+    command clear 2>/dev/null || printf '\033[H\033[2J'
+}
+
+pause() {
+    printf '  %s' "${1:-Press any key to continue...}"
+    { read -n 1 -s -r < /dev/tty; } 2>/dev/null || true
+    echo ""
 }
 
 format_bytes() {
@@ -355,20 +474,19 @@ format_duration() {
     fi
 }
 
+# Escape text for Telegram's legacy Markdown, which knows only these four
 escape_md() {
     local text="$1"
-    text="${text//\\/\\\\}"
     text="${text//\*/\\*}"
     text="${text//_/\\_}"
     text="${text//\`/\\\`}"
     text="${text//\[/\\[}"
-    text="${text//\]/\\]}"
     echo "$text"
 }
 
 # Convert 2-letter country code to human-readable name
 country_code_to_name() {
-    local cc="$1"
+    local cc="${1,,}"
     case "$cc" in
         # Americas (18)
         us) echo "United States" ;; ca) echo "Canada" ;; mx) echo "Mexico" ;;
@@ -461,12 +579,28 @@ detect_os() {
         OS=$(uname -s | tr '[:upper:]' '[:lower:]')
     fi
 
+    # Derivatives (Nobara, CachyOS, Devuan...) name their parent in ID_LIKE
+    local os_id="$OS"
     case "$OS" in
+        ubuntu|debian|linuxmint|pop|elementary|zorin|kali|raspbian|rhel|centos|fedora|rocky|almalinux|ol|oracle|amazon|amzn|arch|manjaro|endeavouros|garuda|opensuse*|sles|alpine) ;;
+        postmarketos) os_id="alpine" ;;
+        *)
+            local _like
+            for _like in $(sed -n 's/^ID_LIKE=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -1); do
+                case "$_like" in
+                    debian|ubuntu|rhel|centos|fedora|arch|opensuse|alpine) os_id="$_like"; break ;;
+                    suse) os_id="opensuse"; break ;;
+                esac
+            done
+            ;;
+    esac
+
+    case "$os_id" in
         ubuntu|debian|linuxmint|pop|elementary|zorin|kali|raspbian)
             OS_FAMILY="debian"
             PKG_MANAGER="apt"
             ;;
-        rhel|centos|fedora|rocky|almalinux|oracle|amazon|amzn)
+        rhel|centos|fedora|rocky|almalinux|ol|oracle|amazon|amzn)
             OS_FAMILY="rhel"
             if command -v dnf &>/dev/null; then
                 PKG_MANAGER="dnf"
@@ -478,7 +612,7 @@ detect_os() {
             OS_FAMILY="arch"
             PKG_MANAGER="pacman"
             ;;
-        opensuse|opensuse-leap|opensuse-tumbleweed|sles)
+        opensuse*|sles)
             OS_FAMILY="suse"
             PKG_MANAGER="zypper"
             ;;
@@ -492,9 +626,7 @@ detect_os() {
             ;;
     esac
 
-    if command -v systemctl &>/dev/null && [ -d /run/systemd/system ]; then
-        HAS_SYSTEMD=true
-    fi
+    has_systemd && HAS_SYSTEMD=true
 
     log_info "Detected: $OS ($OS_FAMILY family), Package manager: $PKG_MANAGER"
 
@@ -510,8 +642,11 @@ install_package() {
 
     case "$PKG_MANAGER" in
         apt)
-            apt-get update -q || log_warn "apt-get update failed, attempting install anyway..."
-            if apt-get install -y -q "$package"; then
+            if [ "$_APT_UPDATED" != "true" ]; then
+                apt-get update -q || log_warn "apt-get update failed, attempting install anyway..."
+                _APT_UPDATED=true
+            fi
+            if DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$package"; then
                 log_success "$package installed successfully"
             else
                 log_error "Failed to install $package"
@@ -578,11 +713,7 @@ check_dependencies() {
     fi
 
     if ! command -v awk &>/dev/null; then
-        case "$PKG_MANAGER" in
-            apt) install_package gawk || log_warn "Could not install gawk" ;;
-            apk) install_package gawk || log_warn "Could not install gawk" ;;
-            *) install_package awk || log_warn "Could not install awk" ;;
-        esac
+        install_package gawk || log_warn "Could not install gawk"
     fi
 
     if ! command -v free &>/dev/null; then
@@ -613,29 +744,11 @@ check_dependencies() {
         esac
     fi
 
-    # GeoIP (for country stats on middle/exit relays — bridges use Tor's built-in CLIENTS_SEEN)
-    # Only needed if user runs non-bridge relay types
-    if ! command -v geoiplookup &>/dev/null && ! command -v mmdblookup &>/dev/null; then
-        log_info "GeoIP tools not found (optional — needed for middle/exit relay country stats)"
-        log_info "Bridges use Tor's built-in country data and don't need GeoIP."
-        case "$PKG_MANAGER" in
-            apt)
-                install_package geoip-bin 2>/dev/null || true
-                install_package geoip-database 2>/dev/null || true
-                ;;
-            dnf|yum)
-                install_package GeoIP 2>/dev/null || true
-                ;;
-            pacman) install_package geoip 2>/dev/null || true ;;
-            zypper) install_package GeoIP 2>/dev/null || true ;;
-            apk) install_package geoip 2>/dev/null || true ;;
-            *) true ;;
-        esac
-    fi
-
     # qrencode is optional — only useful for bridge line QR codes
     if ! command -v qrencode &>/dev/null; then
-        install_package qrencode 2>/dev/null || log_info "qrencode not installed (optional — for bridge line QR codes)"
+        local _qr_pkg="qrencode"
+        [ "$PKG_MANAGER" = "apk" ] && _qr_pkg="libqrencode-tools"
+        install_package "$_qr_pkg" 2>/dev/null || log_info "qrencode not installed (optional — for QR codes)"
     fi
 }
 
@@ -677,24 +790,41 @@ get_cpu_cores() {
     fi
 }
 
+is_ipv4() {
+    [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    local o
+    for o in "${BASH_REMATCH[@]:1}"; do [ "$((10#$o))" -le 255 ] || return 1; done
+}
+
+# Public IPv4 address, or nothing. IPv4 only: the relays and proxies listen on IPv4.
 get_public_ip() {
-    # Try multiple services to get public IP
-    local ip=""
-    ip=$(curl -s --max-time 5 https://api.ipify.org 2>/dev/null) ||
-    ip=$(curl -s --max-time 5 https://ifconfig.me 2>/dev/null) ||
-    ip=$(curl -s --max-time 5 https://icanhazip.com 2>/dev/null) ||
-    ip=""
-    # Validate it looks like an IP (basic check)
-    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$ip" =~ : ]]; then
-        echo "$ip"
-    else
-        echo ""
+    local url ip
+    for url in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
+        ip=$(curl -4 -fsS --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]')
+        if is_ipv4 "$ip"; then
+            echo "$ip"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Sets _PUBLIC_IP, looked up at most once every 5 minutes. Call it directly, not in $( ).
+_PUBLIC_IP=""
+_PUBLIC_IP_TS=0
+load_public_ip() {
+    local now
+    now=$(date +%s)
+    if [ -z "$_PUBLIC_IP" ] || [ $((now - _PUBLIC_IP_TS)) -ge 300 ]; then
+        _PUBLIC_IP=$(get_public_ip)
+        _PUBLIC_IP_TS=$now
     fi
+    [ -n "$_PUBLIC_IP" ]
 }
 
 get_net_speed() {
     local iface
-    iface=$(ip route 2>/dev/null | awk '/default/{print $5; exit}')
+    iface=$(ip route 2>/dev/null | awk '/^default/{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
     if [ -z "$iface" ]; then
         echo "0.00 0.00"
         return
@@ -718,33 +848,63 @@ get_net_speed() {
 # Docker Installation
 #═══════════════════════════════════════════════════════════════════════
 
+start_docker_daemon() {
+    if has_systemd; then
+        systemctl enable docker &>/dev/null || true
+        systemctl start docker 2>/dev/null || true
+    else
+        if command -v rc-update &>/dev/null; then
+            rc-update add docker default 2>/dev/null || true
+        elif command -v update-rc.d &>/dev/null; then
+            update-rc.d docker defaults 2>/dev/null || true
+        elif command -v chkconfig &>/dev/null; then
+            chkconfig docker on 2>/dev/null || true
+        fi
+        rc-service docker start 2>/dev/null || service docker start 2>/dev/null || /etc/init.d/docker start 2>/dev/null || true
+    fi
+}
+
+wait_for_docker() {
+    local retries=30
+    while ! docker info &>/dev/null; do
+        retries=$((retries - 1))
+        [ "$retries" -le 0 ] && return 1
+        sleep 1
+    done
+}
+
 install_docker() {
     if command -v docker &>/dev/null; then
-        log_success "Docker is already installed"
+        if ! docker info &>/dev/null; then
+            log_info "Docker is installed but not running. Starting it..."
+            start_docker_daemon
+        fi
+        if ! wait_for_docker; then
+            log_error "Docker is installed but does not respond. Start it, then run this installer again."
+            return 1
+        fi
+        log_success "Docker is ready"
         return 0
     fi
 
     log_info "Installing Docker..."
 
-    if [ "$OS_FAMILY" = "rhel" ]; then
-        log_info "Adding Docker repo for RHEL..."
-        if command -v dnf &>/dev/null; then
-            dnf install -y -q dnf-plugins-core 2>/dev/null || true
-            dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo 2>/dev/null || true
-        else
-            yum install -y -q yum-utils 2>/dev/null || true
-            yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo 2>/dev/null || true
-        fi
-    fi
+    # get.docker.com does not support these, but their own repos have Docker
+    case "$OS_FAMILY:$OS" in
+        arch:*) install_package docker || true ;;
+        suse:*) install_package docker || true ;;
+        *:amzn|*:amazon) install_package docker || true ;;
+        *:kali) install_package docker.io || true ;;
+        *:nobara) install_package moby-engine || true ;;
+        alpine:*)
+            if ! apk add --no-cache docker docker-cli-compose 2>/dev/null; then
+                log_error "Failed to install Docker on Alpine"
+                return 1
+            fi
+            ;;
+    esac
 
-    if [ "$OS_FAMILY" = "alpine" ]; then
-        if ! apk add --no-cache docker docker-cli-compose 2>/dev/null; then
-            log_error "Failed to install Docker on Alpine"
-            return 1
-        fi
-        rc-update add docker boot 2>/dev/null || true
-        service docker start 2>/dev/null || rc-service docker start 2>/dev/null || true
-    else
+    if ! command -v docker &>/dev/null; then
         # Download Docker install script first, then execute (safer than piping curl|sh)
         local docker_script
         docker_script=$(mktemp) || { log_error "Failed to create temp file"; return 1; }
@@ -761,28 +921,10 @@ install_docker() {
             return 1
         fi
         rm -f "$docker_script"
-
-        if [ "$HAS_SYSTEMD" = "true" ]; then
-            systemctl enable docker 2>/dev/null || true
-            systemctl start docker 2>/dev/null || true
-        else
-            if command -v update-rc.d &>/dev/null; then
-                update-rc.d docker defaults 2>/dev/null || true
-            elif command -v chkconfig &>/dev/null; then
-                chkconfig docker on 2>/dev/null || true
-            elif command -v rc-update &>/dev/null; then
-                rc-update add docker default 2>/dev/null || true
-            fi
-            service docker start 2>/dev/null || /etc/init.d/docker start 2>/dev/null || true
-        fi
     fi
 
-    sleep 3
-    local retries=27
-    while ! docker info &>/dev/null && [ $retries -gt 0 ]; do
-        sleep 1
-        retries=$((retries - 1))
-    done
+    start_docker_daemon
+    wait_for_docker
 
     if docker info &>/dev/null; then
         log_success "Docker installed successfully"
@@ -795,6 +937,16 @@ install_docker() {
 #═══════════════════════════════════════════════════════════════════════
 # Container Naming & Configuration Helpers
 #═══════════════════════════════════════════════════════════════════════
+
+# Numbers of the Tor relays, and "webtunnel" for the WebTunnel bridge
+relay_ids() {
+    seq 1 "${CONTAINER_COUNT:-1}"
+    [ "$WEBTUNNEL_ENABLED" != "true" ] || echo webtunnel
+}
+
+relay_label() {
+    [ "$1" = "webtunnel" ] && echo "WebTunnel bridge" || echo "Relay $1"
+}
 
 get_container_name() {
     local idx=$1
@@ -892,7 +1044,7 @@ get_unbounded_default_memory() {
 }
 
 is_unbounded_running() {
-    docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${UNBOUNDED_CONTAINER}$"
+    container_running "$UNBOUNDED_CONTAINER"
 }
 
 get_container_orport() {
@@ -908,6 +1060,8 @@ get_container_orport() {
 
 get_container_controlport() {
     local idx=$1
+    # Inside its container, see controlport_query
+    [ "$idx" != "webtunnel" ] || { echo webtunnel; return; }
     echo $((CONTROLPORT_BASE + idx - 1))
 }
 
@@ -947,6 +1101,7 @@ get_container_memory() {
 
 get_container_relay_type() {
     local idx=$1
+    [ "$idx" != "webtunnel" ] || { echo bridge; return; }
     local var="RELAY_TYPE_${idx}"
     local val="${!var}"
     if [ -n "$val" ]; then
@@ -956,12 +1111,28 @@ get_container_relay_type() {
     fi
 }
 
+get_container_exit_policy() {
+    local var="EXIT_POLICY_${1}"
+    echo "${!var:-${EXIT_POLICY:-reduced}}"
+}
+
+# BandwidthRate in bytes/s, or nothing for unlimited. Tor refuses less than 75 KB/s.
+get_container_bw_bytes() {
+    local bw
+    bw=$(get_container_bandwidth "$1")
+    [ -z "$bw" ] || [ "$bw" = "-1" ] || awk -v b="$bw" 'BEGIN {v=b*125000; if(v<76800) v=76800; printf "%.0f", v}'
+}
+
 get_container_nickname() {
     local idx=$1
-    if [ "$idx" -le 1 ] 2>/dev/null; then
+    if [ "$idx" = "webtunnel" ]; then
+        local nick="${NICKNAME:-Torware}"
+        echo "${nick:0:17}WT"
+    elif [ "$idx" -le 1 ] 2>/dev/null; then
         echo "$NICKNAME"
     else
-        echo "${NICKNAME}${idx}"
+        # Tor allows 19 characters in total
+        echo "${NICKNAME:0:$((19 - ${#idx}))}${idx}"
     fi
 }
 
@@ -974,7 +1145,6 @@ generate_torrc() {
     local orport=$(get_container_orport $idx)
     local controlport=$(get_container_controlport $idx)
     local ptport=$(get_container_ptport $idx)
-    local bw=$(get_container_bandwidth $idx)
     local nick=$(get_container_nickname $idx)
     local torrc_dir="$CONTAINERS_DIR/relay-${idx}"
 
@@ -984,20 +1154,14 @@ generate_torrc() {
     local safe_contact
     safe_contact=$(printf '%s' "$CONTACT_INFO" | tr -d '\042\134')
 
-    # Convert bandwidth from Mbps to bytes/sec for torrc
-    local bw_bytes=""
-    local bw_burst=""
-    if [ "$bw" != "-1" ] && [ -n "$bw" ]; then
-        # BandwidthRate in bytes per second (Mbps * 125000 = bytes/sec)
-        bw_bytes=$(awk -v b="$bw" 'BEGIN {printf "%.0f", b * 125000}')
-        # Burst = 2x rate
-        bw_burst=$(awk -v b="$bw" 'BEGIN {printf "%.0f", b * 250000}')
-    fi
+    # Bandwidth in bytes/sec for torrc; burst is 2x the rate
+    local bw_bytes bw_burst=""
+    bw_bytes=$(get_container_bw_bytes $idx)
+    [ -n "$bw_bytes" ] && bw_burst=$((bw_bytes * 2))
 
-    # Detect public IP for Address directive (critical for NAT/cloud providers)
-    local public_ip
-    public_ip=$(get_public_ip)
-
+    # Public IP for the Address directive (critical for NAT/cloud providers)
+    load_public_ip
+    local public_ip="$_PUBLIC_IP"
     local torrc_file="$torrc_dir/torrc"
 
     cat > "$torrc_file" << EOF
@@ -1017,7 +1181,8 @@ EOF
 
     cat >> "$torrc_file" << EOF
 
-# Network Ports
+# Network Ports (no SOCKS port: a second relay on this host could not bind it)
+SocksPort 0
 ORPort ${orport}
 ControlPort 127.0.0.1:${controlport}
 
@@ -1036,7 +1201,7 @@ EOF
 
 # Bridge Configuration (obfs4)
 BridgeRelay 1
-ServerTransportPlugin obfs4 exec /usr/bin/obfs4proxy
+ServerTransportPlugin obfs4 exec /usr/bin/lyrebird
 ServerTransportListenAddr obfs4 0.0.0.0:${ptport}
 ExtORPort auto
 PublishServerDescriptor bridge
@@ -1056,7 +1221,8 @@ EOF
             cat >> "$torrc_file" << EOF
 
 # Exit Relay Configuration
-$(generate_exit_policy)
+ExitRelay 1
+$(generate_exit_policy "$(get_container_exit_policy $idx)")
 PublishServerDescriptor v3
 EOF
             ;;
@@ -1080,8 +1246,16 @@ EOF
 
 # Traffic Accounting
 AccountingMax ${DATA_CAP_GB} GB
+AccountingRule sum
 AccountingStart month 1 00:00
 EOF
+    fi
+
+    # Tor asks operators to declare public relays they run together. Bridges are never listed.
+    local family
+    family=$(get_relay_family)
+    if [ -n "$family" ]; then
+        printf '\n# Relays run by the same operator\nMyFamily %s\n' "$family" >> "$torrc_file"
     fi
 
     # Logging
@@ -1094,8 +1268,42 @@ EOF
     chmod 644 "$torrc_file"
 }
 
+# "$FP1,$FP2" for the middle/exit relays here, or nothing if fewer than two are known
+get_relay_family() {
+    local i fp n=0 list=""
+    for i in $(seq 1 "${CONTAINER_COUNT:-1}"); do
+        [ "$(get_container_relay_type "$i")" = "bridge" ] && continue
+        fp=$(get_tor_fingerprint "$i")
+        [ -n "$fp" ] || continue
+        list+="${list:+,}\$${fp}"
+        n=$((n + 1))
+    done
+    [ "$n" -ge 2 ] && echo "$list"
+}
+
+# New relays have no fingerprint until they have started once, so declare the
+# family afterwards and let the running relays reload it.
+apply_relay_family() {
+    local i cname family line public=0
+    for i in $(seq 1 "${CONTAINER_COUNT:-1}"); do
+        [ "$(get_container_relay_type "$i")" = "bridge" ] || public=$((public + 1))
+    done
+    family=$(get_relay_family)
+    # Two relays or more but no list: a fingerprint is not there yet. Keep what is set.
+    [ -n "$family" ] || [ "$public" -lt 2 ] || return 0
+    line="${family:+MyFamily $family}"
+    for i in $(seq 1 "${CONTAINER_COUNT:-1}"); do
+        [ "$(get_container_relay_type "$i")" = "bridge" ] && continue
+        cname=$(get_container_name "$i")
+        container_running "$cname" || continue
+        [ "$(grep '^MyFamily ' "$CONTAINERS_DIR/relay-${i}/torrc" 2>/dev/null)" = "$line" ] && continue
+        generate_torrc "$i"
+        docker kill -s HUP "$cname" >/dev/null 2>&1 || true
+    done
+}
+
 generate_exit_policy() {
-    case "${EXIT_POLICY:-reduced}" in
+    case "${1:-${EXIT_POLICY:-reduced}}" in
         reduced)
             cat << 'EOF'
 # Reduced Exit Policy (web traffic only)
@@ -1203,38 +1411,39 @@ get_nc_cmd() {
     fi
 }
 
-# Read cookie from Docker volume and convert to hex (cached for 60s)
+# Forget what is cached about a relay (after a restart or a key change)
+clear_relay_cache() {
+    rm -f "${TMPDIR:-/tmp}/.tor_cookie_cache_$1" "${TMPDIR:-/tmp}/.tor_fp_cache_$1" 2>/dev/null || true
+}
+
+# Print a cache file if it is fresh. It must be our own regular file: /tmp is
+# shared, and another user could plant one.
+read_cache() {
+    local cache_file="$1" max_age="$2" mtime age
+    [ -f "$cache_file" ] && [ ! -L "$cache_file" ] && [ -O "$cache_file" ] || return 1
+    mtime=$(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file" 2>/dev/null || echo 0)
+    age=$(( $(date +%s) - mtime ))
+    [ "$age" -lt "$max_age" ] && [ "$age" -ge 0 ] && [ -s "$cache_file" ] && cat "$cache_file"
+}
+
+write_cache() {
+    local cache_file="$1" value="$2" tmp_cache
+    # Write to a temp file, then move it into place in one step
+    tmp_cache=$(mktemp "${cache_file}.XXXXXX" 2>/dev/null) || return 0
+    echo "$value" > "$tmp_cache" && mv -f "$tmp_cache" "$cache_file" 2>/dev/null || rm -f "$tmp_cache"
+}
+
+# ControlPort cookie as hex (cached for 60s)
 get_control_cookie() {
     local idx=$1
-    local vol=$(get_volume_name $idx)
     local cache_file="${TMPDIR:-/tmp}/.tor_cookie_cache_${idx}"
-
-    # Symlink protection - refuse to use if symlink
-    if [ -L "$cache_file" ]; then
-        rm -f "$cache_file" 2>/dev/null
-    fi
-
-    # Use cache if fresh and regular file (avoid spawning Docker container every call)
-    if [ -f "$cache_file" ] && [ ! -L "$cache_file" ]; then
-        local mtime
-        mtime=$(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file" 2>/dev/null || echo 0)
-        local age=$(( $(date +%s) - mtime ))
-        if [ "$age" -lt 60 ] && [ "$age" -ge 0 ]; then
-            cat "$cache_file"
-            return
-        fi
-    fi
+    read_cache "$cache_file" 60 && return
 
     local cookie
-    cookie=$(docker run --rm -v "${vol}:/data:ro" alpine \
-        sh -c 'od -A n -t x1 /data/control_auth_cookie 2>/dev/null | tr -d " \n"' 2>/dev/null)
-
-    if [ -n "$cookie" ]; then
-        # Write to temp file then atomically move to prevent TOCTOU race
-        local tmp_cache
-        tmp_cache=$(mktemp "${TMPDIR:-/tmp}/.tor_cookie_cache_${idx}.XXXXXX" 2>/dev/null) || return
-        ( umask 077; echo "$cookie" > "$tmp_cache" ) && mv -f "$tmp_cache" "$cache_file" 2>/dev/null
-    fi
+    cookie=$(timeout 10 docker exec "$(get_container_name "$idx")" \
+        od -A n -t x1 /var/lib/tor/control_auth_cookie 2>/dev/null | tr -d ' \r\n')
+    [[ "$cookie" =~ ^[0-9a-f]{64}$ ]] || return 1
+    write_cache "$cache_file" "$cookie"
     echo "$cookie"
 }
 
@@ -1242,172 +1451,149 @@ get_control_cookie() {
 controlport_query() {
     local port=$1
     shift
+    if [ "$port" = "webtunnel" ]; then
+        # This bridge has its own network, so ask from inside its container
+        timeout 10 docker exec "torware-webtunnel" bash -c '
+            exec 3<>/dev/tcp/127.0.0.1/9051 || exit 1
+            {
+                printf "AUTHENTICATE %s\r\n" "$(od -An -tx1 /var/lib/tor/control_auth_cookie | tr -d " \n")"
+                printf "%s\r\n" "$@" QUIT
+            } >&3
+            timeout 5 cat <&3 | tr -d "\r"' _ "$@" 2>/dev/null
+        return
+    fi
     local nc_cmd=$(get_nc_cmd)
 
     if [ -z "$nc_cmd" ]; then
         return 1
     fi
 
-    # Build the query: authenticate, run commands, quit
     local idx=$((port - CONTROLPORT_BASE + 1))
-    local cookie=$(get_control_cookie $idx)
+    local cookie out cmd try
+    for try in 1 2; do
+        cookie=$(get_control_cookie $idx)
+        [ -z "$cookie" ] && return 1
 
-    if [ -z "$cookie" ]; then
-        return 1
-    fi
+        # Authenticate, run commands, quit
+        out=$({
+            printf 'AUTHENTICATE %s\r\n' "$cookie"
+            for cmd in "$@"; do
+                printf "%s\r\n" "$cmd"
+            done
+            printf "QUIT\r\n"
+        } | timeout 5 "$nc_cmd" 127.0.0.1 "$port" 2>/dev/null | tr -d '\r')
 
-    {
-        printf 'AUTHENTICATE %s\r\n' "$cookie"
-        for cmd in "$@"; do
-            printf "%s\r\n" "$cmd"
-        done
-        printf "QUIT\r\n"
-    } | timeout 5 "$nc_cmd" 127.0.0.1 "$port" 2>/dev/null | tr -d '\r'
+        # Tor makes a new cookie at every start; drop a stale one and try again
+        [[ "$out" == 515* ]] || break
+        rm -f "${TMPDIR:-/tmp}/.tor_cookie_cache_${idx}" 2>/dev/null
+    done
+    [ -n "$out" ] && [[ "$out" != 515* ]] && printf '%s\n' "$out"
 }
+
+# These read a controlport_query reply on stdin
+parse_traffic_read() { sed -n 's/.*traffic\/read=\([0-9]*\).*/\1/p' | head -1; }
+parse_traffic_written() { sed -n 's/.*traffic\/written=\([0-9]*\).*/\1/p' | head -1; }
+# With a single entry Tor answers on one line: "250-circuit-status=1 BUILT ..."
+count_circuits() { grep -cE '^(250-circuit-status=)?[0-9]+ (BUILT|EXTENDED|LAUNCHED)' || true; }
+# Bridge clients have no fingerprint, only an address, so count by state
+count_connections() { grep -cE '^(250-orconn-status=)?[^ ]+ CONNECTED$' || true; }
 
 # Get traffic bytes (read, written) from a container
 get_tor_traffic() {
-    local idx=$1
-    local port=$(get_container_controlport $idx)
-    local result
+    local port=$(get_container_controlport $1)
+    local result read_bytes write_bytes
     result=$(controlport_query "$port" "GETINFO traffic/read" "GETINFO traffic/written" 2>/dev/null)
-
-    local read_bytes write_bytes
-    read_bytes=$(echo "$result" | sed -n 's/.*traffic\/read=\([0-9]*\).*/\1/p' | head -1 2>/dev/null || echo "0")
-    write_bytes=$(echo "$result" | sed -n 's/.*traffic\/written=\([0-9]*\).*/\1/p' | head -1 2>/dev/null || echo "0")
-
-    echo "$read_bytes $write_bytes"
+    read_bytes=$(echo "$result" | parse_traffic_read)
+    write_bytes=$(echo "$result" | parse_traffic_written)
+    echo "${read_bytes:-0} ${write_bytes:-0}"
 }
 
 # Get circuit count from a container
 get_tor_circuits() {
-    local idx=$1
-    local port=$(get_container_controlport $idx)
-    local result
-    result=$(controlport_query "$port" "GETINFO circuit-status" 2>/dev/null)
-
-    # Count lines that start with a circuit ID (number)
-    local count
-    count=$(echo "$result" | grep -cE '^[0-9]+ (BUILT|EXTENDED|LAUNCHED)' 2>/dev/null || echo "0")
-    count=${count//[^0-9]/}
-    echo "${count:-0}"
+    controlport_query "$(get_container_controlport $1)" "GETINFO circuit-status" 2>/dev/null | count_circuits
 }
 
 # Get OR connection count
 get_tor_connections() {
-    local idx=$1
-    local port=$(get_container_controlport $idx)
-    local result
-    result=$(controlport_query "$port" "GETINFO orconn-status" 2>/dev/null)
-
-    local count
-    count=$(echo "$result" | grep -c '\$' 2>/dev/null || echo "0")
-    count=${count//[^0-9]/}
-    echo "${count:-0}"
-}
-
-# Get accounting info (data cap usage)
-get_tor_accounting() {
-    local idx=$1
-    local port=$(get_container_controlport $idx)
-    local result
-    result=$(controlport_query "$port" \
-        "GETINFO accounting/enabled" \
-        "GETINFO accounting/bytes" \
-        "GETINFO accounting/bytes-left" \
-        "GETINFO accounting/interval-end" 2>/dev/null)
-    echo "$result"
+    controlport_query "$(get_container_controlport $1)" "GETINFO orconn-status" 2>/dev/null | count_connections
 }
 
 # Get relay fingerprint (cached for 300s to avoid spawning Docker container every call)
 get_tor_fingerprint() {
     local idx=$1
     local cache_file="${TMPDIR:-/tmp}/.tor_fp_cache_${idx}"
+    read_cache "$cache_file" 300 && return
 
-    # Symlink protection - refuse to use if symlink
-    if [ -L "$cache_file" ]; then
-        rm -f "$cache_file" 2>/dev/null
+    local cname=$(get_container_name $idx) fp
+    if container_running "$cname"; then
+        fp=$(timeout 10 docker exec "$cname" cat /var/lib/tor/fingerprint 2>/dev/null | awk '{print $2}')
+    elif docker volume inspect "$(get_volume_name $idx)" &>/dev/null; then
+        # The check matters: "docker run -v" would create a missing volume
+        fp=$(docker run --rm -v "$(get_volume_name $idx):/data:ro" alpine cat /data/fingerprint 2>/dev/null | awk '{print $2}')
     fi
-
-    if [ -f "$cache_file" ] && [ ! -L "$cache_file" ]; then
-        local mtime
-        mtime=$(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file" 2>/dev/null || echo 0)
-        local age=$(( $(date +%s) - mtime ))
-        if [ "$age" -lt 300 ] && [ "$age" -ge 0 ]; then
-            cat "$cache_file"
-            return
-        fi
-    fi
-    local vol=$(get_volume_name $idx)
-    local fp
-    fp=$(docker run --rm -v "${vol}:/data:ro" alpine \
-        cat /data/fingerprint 2>/dev/null | awk '{print $2}')
-    if [ -n "$fp" ]; then
-        # Write to temp file then atomically move to prevent TOCTOU race
-        local tmp_cache
-        tmp_cache=$(mktemp "${TMPDIR:-/tmp}/.tor_fp_cache_${idx}.XXXXXX" 2>/dev/null) || return
-        ( umask 077; echo "$fp" > "$tmp_cache" ) && mv -f "$tmp_cache" "$cache_file" 2>/dev/null
-    fi
+    [[ "$fp" =~ ^[0-9A-F]{40}$ ]] || return 1
+    write_cache "$cache_file" "$fp"
     echo "$fp"
 }
 
-# Cached external IP (avoids repeated curl calls)
-_CACHED_EXTERNAL_IP=""
-_get_external_ip() {
-    if [ -z "$_CACHED_EXTERNAL_IP" ]; then
-        _CACHED_EXTERNAL_IP=$(curl -s --max-time 5 ifconfig.me 2>/dev/null || echo "")
-    fi
-    echo "$_CACHED_EXTERNAL_IP"
-}
-
-# Get bridge line (for obfs4 bridges)
+# Get bridge line (for obfs4 bridges). Prints nothing and returns 1 if any part is
+# unknown: a line with a missing address or fingerprint cannot work.
 get_bridge_line() {
     local idx=$1
+    [ "$idx" != "webtunnel" ] || { get_webtunnel_line; return; }
     local cname=$(get_container_name $idx)
     local raw
     raw=$(docker exec "$cname" cat /var/lib/tor/pt_state/obfs4_bridgeline.txt 2>/dev/null | grep -vE '^#|^$' | head -1)
-    if [ -n "$raw" ]; then
-        # Replace placeholders with real IP, port, and fingerprint
-        local ip
-        ip=$(_get_external_ip)
-        local ptport=$(get_container_ptport "$idx")
-        local fp=$(get_tor_fingerprint "$idx")
-        if [ -n "$ip" ]; then
-            raw="${raw/<IP ADDRESS>/$ip}"
-            raw="${raw/<PORT>/$ptport}"
-            raw="${raw/<FINGERPRINT>/$fp}"
-        fi
-        echo "$raw"
-    fi
+    [ -n "$raw" ] || return 1
+
+    load_public_ip || return 1
+    local ptport=$(get_container_ptport "$idx")
+    local fp=$(get_tor_fingerprint "$idx")
+    [ -n "$fp" ] || return 1
+    raw="${raw#Bridge }"
+    raw="${raw/<IP ADDRESS>/$_PUBLIC_IP}"
+    raw="${raw/<PORT>/$ptport}"
+    raw="${raw/<FINGERPRINT>/$fp}"
+    [[ "$raw" != *"<"* ]] && echo "$raw"
 }
 
 # Get bridge client country stats (bridges only — uses Tor's built-in CLIENTS_SEEN)
 # Returns lines like: ir=50 cn=120 us=30
 get_tor_clients_seen() {
-    local idx=$1
-    local port=$(get_container_controlport $idx)
-    local result
-    result=$(controlport_query "$port" "GETINFO status/clients-seen" 2>/dev/null)
     # Extract the CountrySummary field: cc=num,cc=num,...
-    local countries
-    countries=$(echo "$result" | sed -n 's/.*CountrySummary=\([^ \r]*\).*/\1/p' | head -1 2>/dev/null)
-    echo "$countries"
+    controlport_query "$(get_container_controlport $1)" "GETINFO status/clients-seen" 2>/dev/null \
+        | sed -n 's/.*CountrySummary=\([^ ]*\).*/\1/p' | head -1
 }
 
-# Resolve IP to country via Tor ControlPort
-tor_geo_lookup() {
-    local ip=$1
-    # Validate IP format (IPv4 only)
-    if ! [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        echo "??"
-        return
+# Country of every peer connected to a relay, one "country name" per line.
+# Known relays appear in orconn-status only as $FINGERPRINT~nick, so their address
+# comes from the consensus (ns/id). Peers without a fingerprint are mostly Tor
+# users: only their country is printed, their address is never stored.
+get_relay_peer_countries() {
+    local port=$(get_container_controlport $1)
+    local peers fps ips ip cc
+    peers=$(controlport_query "$port" "GETINFO orconn-status" 2>/dev/null \
+        | sed 's/^250-orconn-status=//' | grep ' CONNECTED$')
+    [ -n "$peers" ] || return 0
+
+    local -a queries=()
+    while read -r fps; do
+        [ -n "$fps" ] && queries+=("GETINFO ns/id/$fps")
+    done < <(echo "$peers" | grep -oE '^\$[0-9A-F]{40}' | tr -d '$' | head -3000)
+    ips=$(echo "$peers" | grep -oE '^([0-9]{1,3}\.){3}[0-9]{1,3}')
+    if [ ${#queries[@]} -gt 0 ]; then
+        ips+=$'\n'$(controlport_query "$port" "${queries[@]}" 2>/dev/null \
+            | awk '/^r /{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/){print $i; break}}')
     fi
-    local idx=${2:-1}
-    local port=$(get_container_controlport $idx)
-    local result
-    result=$(controlport_query "$port" "GETINFO ip-to-country/$ip" 2>/dev/null)
-    local sed_safe_ip=$(printf '%s' "$ip" | sed 's/[.]/\\./g; s/[/]/\\//g')
-    echo "$result" | sed -n "s/.*ip-to-country\/${sed_safe_ip}=\([^\r]*\)/\1/p" | head -1 || echo "??"
+
+    queries=()
+    while read -r ip; do
+        is_ipv4 "$ip" && queries+=("GETINFO ip-to-country/$ip")
+    done <<< "$ips"
+    [ ${#queries[@]} -gt 0 ] || return 0
+    controlport_query "$port" "${queries[@]}" 2>/dev/null \
+        | sed -n 's/^250-ip-to-country\/[^=]*=\(.*\)$/\1/p' \
+        | while read -r cc; do country_code_to_name "$cc"; done
 }
 
 #═══════════════════════════════════════════════════════════════════════
@@ -1415,7 +1601,20 @@ tor_geo_lookup() {
 #═══════════════════════════════════════════════════════════════════════
 
 prompt_relay_settings() {
+  local _v
   while true; do
+    # Start clean: after "n" at the end, or on a reinstall, nothing from the
+    # previous round may leak into this one
+    for _v in 1 2 3 4 5; do
+        unset "RELAY_TYPE_$_v" "BANDWIDTH_$_v" "EXIT_POLICY_$_v" "CPUS_$_v" "MEMORY_$_v" "ORPORT_$_v" "PT_PORT_$_v"
+    done
+    EXIT_POLICY="reduced"
+    SNOWFLAKE_ENABLED="false"
+    UNBOUNDED_ENABLED="false"
+    WEBTUNNEL_ENABLED="false"
+    MTPROXY_ENABLED="false"
+    local input_mode="" confirm="" same_type=""
+
     local ram_mb=$(get_ram_mb)
     local cpu_cores=$(get_cpu_cores)
 
@@ -1437,7 +1636,7 @@ prompt_relay_settings() {
     # ── Suggested Setup Modes ──
     echo -e "  ${BOLD}Choose a Setup Mode:${NC}"
     echo ""
-    echo -e "  ${DIM}Options 1-4: You can add Snowflake, Lantern, or Telegram proxy later from the menu.${NC}"
+    echo -e "  ${DIM}Options 1-4: You can add the others (5-8) later from the menu.${NC}"
     echo ""
     echo -e "  ${GREEN}${BOLD}  1. Single Bridge${NC} (${BOLD}RECOMMENDED${NC})"
     echo -e "       1 obfs4 bridge container — ideal for most users"
@@ -1476,11 +1675,16 @@ prompt_relay_settings() {
     echo -e "       Helps censored users access Telegram"
     echo -e "       FakeTLS disguises traffic as HTTPS, share link/QR"
     echo ""
+    echo -e "  ${CYAN}  8. WebTunnel Bridge Only${NC}"
+    echo -e "       Tor bridge that looks like a normal HTTPS website"
+    echo -e "       Often works where obfs4 bridges are blocked"
+    echo -e "       Needs a domain name that points to this server"
+    echo ""
     echo -e "  ${DIM}  0. Exit${NC}"
     echo ""
 
     echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
-    echo -e "  Choose setup mode [0-7] (default: 1)"
+    echo -e "  Choose setup mode [0-8] (default: 1)"
     echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
     read -p "  mode: " input_mode < /dev/tty || true
 
@@ -1542,7 +1746,7 @@ prompt_relay_settings() {
                 3)
                     echo ""
                     echo -e "${RED}╔═══════════════════════════════════════════════════════════════════╗${NC}"
-                    echo -e "${RED}║  EXIT RELAY — LEGAL WARNING                                      ║${NC}"
+                    echo -e "${RED}║  EXIT RELAY — LEGAL WARNING                                       ║${NC}"
                     echo -e "${RED}╠═══════════════════════════════════════════════════════════════════╣${NC}"
                     echo -e "${RED}║                                                                   ║${NC}"
                     echo -e "${RED}║  Running an exit relay means:                                     ║${NC}"
@@ -1611,8 +1815,8 @@ prompt_relay_settings() {
                 read -p "  RAM limit [${_def_mem}]: " _sf_mem < /dev/tty || true
                 [ -z "$_sf_cpu" ] && _sf_cpu="$_def_cpu"
                 [ -z "$_sf_mem" ] && _sf_mem="$_def_mem"
-                [[ "$_sf_cpu" =~ ^[0-9]+\.?[0-9]*$ ]] || _sf_cpu="$_def_cpu"
-                [[ "$_sf_mem" =~ ^[0-9]+[mMgG]$ ]] || _sf_mem="$_def_mem"
+                valid_cpus "$_sf_cpu" || _sf_cpu="$_def_cpu"
+                valid_memory "$_sf_mem" || _sf_mem="$_def_mem"
                 _sf_mem=$(echo "$_sf_mem" | tr '[:upper:]' '[:lower:]')
                 eval "SNOWFLAKE_CPUS_${_si}=\"$_sf_cpu\""
                 eval "SNOWFLAKE_MEMORY_${_si}=\"$_sf_mem\""
@@ -1632,8 +1836,8 @@ prompt_relay_settings() {
             read -p "  RAM limit [${_def_ub_mem}]: " _ub_mem < /dev/tty || true
             [ -z "$_ub_cpu" ] && _ub_cpu="$_def_ub_cpu"
             [ -z "$_ub_mem" ] && _ub_mem="$_def_ub_mem"
-            [[ "$_ub_cpu" =~ ^[0-9]+\.?[0-9]*$ ]] || _ub_cpu="$_def_ub_cpu"
-            [[ "$_ub_mem" =~ ^[0-9]+[mMgG]$ ]] || _ub_mem="$_def_ub_mem"
+            valid_cpus "$_ub_cpu" || _ub_cpu="$_def_ub_cpu"
+            valid_memory "$_ub_mem" || _ub_mem="$_def_ub_mem"
             _ub_mem=$(echo "$_ub_mem" | tr '[:upper:]' '[:lower:]')
             UNBOUNDED_CPUS="$_ub_cpu"
             UNBOUNDED_MEMORY="$_ub_mem"
@@ -1656,14 +1860,13 @@ prompt_relay_settings() {
                 2) MTPROXY_DOMAIN="google.com" ;;
                 3)
                     read -p "  Enter domain (e.g. microsoft.com): " _mtp_custom_dom < /dev/tty || true
-                    MTPROXY_DOMAIN="${_mtp_custom_dom:-cloudflare.com}"
+                    set_mtproxy_domain "$_mtp_custom_dom" || MTPROXY_DOMAIN="cloudflare.com"
                     ;;
                 *) MTPROXY_DOMAIN="cloudflare.com" ;;
             esac
             echo ""
             read -p "  Port [8443]: " _mtp_port < /dev/tty || true
-            MTPROXY_PORT="${_mtp_port:-8443}"
-            [[ "$MTPROXY_PORT" =~ ^[0-9]+$ ]] || MTPROXY_PORT=8443
+            set_mtproxy_port "${_mtp_port:-8443}" || MTPROXY_PORT=8443
             echo ""
             local _def_mtp_cpu="0.5"
             local _def_mtp_mem="128m"
@@ -1671,15 +1874,29 @@ prompt_relay_settings() {
             read -p "  RAM limit [${_def_mtp_mem}]: " _mtp_mem < /dev/tty || true
             [ -z "$_mtp_cpu" ] && _mtp_cpu="$_def_mtp_cpu"
             [ -z "$_mtp_mem" ] && _mtp_mem="$_def_mtp_mem"
-            [[ "$_mtp_cpu" =~ ^[0-9]+\.?[0-9]*$ ]] || _mtp_cpu="$_def_mtp_cpu"
-            [[ "$_mtp_mem" =~ ^[0-9]+[mMgG]$ ]] || _mtp_mem="$_def_mtp_mem"
+            valid_cpus "$_mtp_cpu" || _mtp_cpu="$_def_mtp_cpu"
+            valid_memory "$_mtp_mem" || _mtp_mem="$_def_mtp_mem"
             _mtp_mem=$(echo "$_mtp_mem" | tr '[:upper:]' '[:lower:]')
             MTPROXY_CPUS="$_mtp_cpu"
             MTPROXY_MEMORY="$_mtp_mem"
-            MTPROXY_SECRET=""  # Will be generated on first run
             echo -e "  MTProxy: ${GREEN}Enabled${NC} (Port: ${MTPROXY_PORT}, Domain: ${MTPROXY_DOMAIN})"
             echo ""
             echo -e "  ${DIM}Tip: You can configure connection limits and geo-blocking in the main menu.${NC}"
+            ;;
+        8)
+            # WebTunnel-only mode: no relay with ports of its own
+            RELAY_TYPE="none"
+            CONTAINER_COUNT=0
+            echo -e "  Selected: ${CYAN}WebTunnel Bridge Only${NC}"
+            if ! setup_webtunnel; then
+                echo ""
+                read -n 1 -s -r -p "  Press any key to choose another mode..." < /dev/tty || exit 1
+                continue
+            fi
+            echo ""
+            echo -e "  Contact email (lets the Tor Project reach you if there is a problem)"
+            read -p "  email [${CONTACT_INFO:-nobody@example.com}]: " input_email < /dev/tty || true
+            CONTACT_INFO="${input_email:-${CONTACT_INFO:-nobody@example.com}}"
             ;;
         0)
             echo -e "  ${YELLOW}Exiting setup.${NC}"
@@ -1745,8 +1962,20 @@ prompt_relay_settings() {
                         echo -e "    -> ${YELLOW}Middle Relay${NC}"
                         ;;
                     3)
-                        printf -v "RELAY_TYPE_${ci}" '%s' "exit"
-                        echo -e "    -> ${RED}Exit Relay${NC}"
+                        local _exit_ok=""
+                        [ "$RELAY_TYPE" = "exit" ] && _exit_ok="I UNDERSTAND"
+                        if [ -z "$_exit_ok" ]; then
+                            echo -e "    ${RED}Exit relay: your IP becomes the visible source of other people's traffic.${NC}"
+                            echo -e "    ${RED}Expect abuse complaints. Your ISP or host must allow it.${NC}"
+                            read -p "    Type 'I UNDERSTAND' to continue, or press Enter for Bridge: " _exit_ok < /dev/tty || true
+                        fi
+                        if [ "$_exit_ok" = "I UNDERSTAND" ]; then
+                            printf -v "RELAY_TYPE_${ci}" '%s' "exit"
+                            echo -e "    -> ${RED}Exit Relay${NC} (${EXIT_POLICY} exit policy)"
+                        else
+                            printf -v "RELAY_TYPE_${ci}" '%s' "bridge"
+                            echo -e "    -> ${GREEN}Bridge${NC}"
+                        fi
                         ;;
                     *)
                         printf -v "RELAY_TYPE_${ci}" '%s' "bridge"
@@ -1770,10 +1999,10 @@ prompt_relay_settings() {
                 echo -e "  ${RED}║${NC}  Middle relays are PUBLICLY LISTED in the Tor consensus. ${RED}║${NC}"
                 echo -e "  ${RED}║${NC}                                                          ${RED}║${NC}"
                 echo -e "  ${RED}║${NC}  Running both on the same IP exposes your bridge's IP    ${RED}║${NC}"
-                echo -e "  ${RED}║${NC}  through the public relay listing, defeating the purpose  ${RED}║${NC}"
+                echo -e "  ${RED}║${NC}  through the public relay listing, defeating the purpose ${RED}║${NC}"
                 echo -e "  ${RED}║${NC}  of running a bridge.                                    ${RED}║${NC}"
                 echo -e "  ${RED}║${NC}                                                          ${RED}║${NC}"
-                echo -e "  ${RED}║${NC}  Safe combos: all bridges OR all middle relays.           ${RED}║${NC}"
+                echo -e "  ${RED}║${NC}  Safe combos: all bridges OR all middle relays.          ${RED}║${NC}"
                 echo -e "  ${RED}╚══════════════════════════════════════════════════════════╝${NC}"
                 echo ""
                 read -p "  Continue anyway? [y/N] " _mix_confirm < /dev/tty || true
@@ -1809,7 +2038,7 @@ prompt_relay_settings() {
 
     # ── Contact Info ──
     echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
-    echo -e "  Enter contact email (shown to Tor Project, not public)"
+    echo -e "  Enter contact email (${BOLD}published${NC} with your relay: use one you can share)"
     echo -e "  Press Enter to skip"
     echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
     read -p "  email: " input_email < /dev/tty || true
@@ -1857,20 +2086,25 @@ prompt_relay_settings() {
 
     # ── Data Cap ──
     echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
-    echo -e "  Set a monthly data cap? (in GB, 0 = unlimited)"
+    echo -e "  Set a monthly data cap per relay? (in GB, 0 = unlimited)"
+    echo -e "  Counts download + upload together."
     echo -e "  Tor will automatically hibernate when cap is reached."
     echo -e "  Press Enter for default: ${GREEN}0${NC} (unlimited)"
     echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
-    read -p "  data cap (GB): " input_cap < /dev/tty || true
-
-    if [ -z "$input_cap" ] || [ "$input_cap" = "0" ]; then
-        DATA_CAP_GB=0
-    elif [[ "$input_cap" =~ ^[0-9]+$ ]] && [ "$input_cap" -ge 1 ]; then
-        DATA_CAP_GB=$input_cap
-    else
-        log_warn "Invalid input. Using unlimited."
-        DATA_CAP_GB=0
-    fi
+    DATA_CAP_GB=0
+    while true; do
+        local input_cap=""
+        read -p "  data cap (GB): " input_cap < /dev/tty || break
+        input_cap="${input_cap//[[:space:]]/}"
+        input_cap="${input_cap%[gG][bB]}"
+        [ -z "$input_cap" ] && break
+        if [[ "$input_cap" =~ ^[0-9]{1,7}$ ]]; then
+            DATA_CAP_GB=$((10#$input_cap))
+            break
+        fi
+        # Never guess "unlimited" here: on a metered server that costs money
+        log_warn "Enter a whole number of GB, such as 500 (0 = unlimited)."
+    done
 
     echo ""
 
@@ -1909,8 +2143,8 @@ prompt_relay_settings() {
             read -p "  RAM limit [${_def_mem}]: " _sf_mem < /dev/tty || true
             [ -z "$_sf_cpu" ] && _sf_cpu="$_def_cpu"
             [ -z "$_sf_mem" ] && _sf_mem="$_def_mem"
-            [[ "$_sf_cpu" =~ ^[0-9]+\.?[0-9]*$ ]] || _sf_cpu="$_def_cpu"
-            [[ "$_sf_mem" =~ ^[0-9]+[mMgG]$ ]] || _sf_mem="$_def_mem"
+            valid_cpus "$_sf_cpu" || _sf_cpu="$_def_cpu"
+            valid_memory "$_sf_mem" || _sf_mem="$_def_mem"
             _sf_mem=$(echo "$_sf_mem" | tr '[:upper:]' '[:lower:]')
             eval "SNOWFLAKE_CPUS_${_si}=\"$_sf_cpu\""
             eval "SNOWFLAKE_MEMORY_${_si}=\"$_sf_mem\""
@@ -1936,8 +2170,8 @@ prompt_relay_settings() {
         read -p "  RAM limit [${_def_ub_mem}]: " _ub_mem < /dev/tty || true
         [ -z "$_ub_cpu" ] && _ub_cpu="$_def_ub_cpu"
         [ -z "$_ub_mem" ] && _ub_mem="$_def_ub_mem"
-        [[ "$_ub_cpu" =~ ^[0-9]+\.?[0-9]*$ ]] || _ub_cpu="$_def_ub_cpu"
-        [[ "$_ub_mem" =~ ^[0-9]+[mMgG]$ ]] || _ub_mem="$_def_ub_mem"
+        valid_cpus "$_ub_cpu" || _ub_cpu="$_def_ub_cpu"
+        valid_memory "$_ub_mem" || _ub_mem="$_def_ub_mem"
         _ub_mem=$(echo "$_ub_mem" | tr '[:upper:]' '[:lower:]')
         UNBOUNDED_CPUS="$_ub_cpu"
         UNBOUNDED_MEMORY="$_ub_mem"
@@ -1945,6 +2179,22 @@ prompt_relay_settings() {
     else
         UNBOUNDED_ENABLED="false"
         echo -e "  Unbounded: ${DIM}Disabled${NC}"
+    fi
+
+    # ── WebTunnel bridge ──
+    if webtunnel_supported; then
+        echo ""
+        echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
+        echo -e "  ${BOLD}WebTunnel Bridge${NC}"
+        echo -e "  A second Tor bridge that looks like a normal HTTPS website."
+        echo -e "  Often works where obfs4 bridges are blocked."
+        echo -e "  ${YELLOW}Needs a domain name that points to this server.${NC}"
+        echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
+        read -p "  Enable WebTunnel bridge? [y/N] " input_wt < /dev/tty || true
+        if ! [[ "$input_wt" =~ ^[Yy]$ ]] || ! setup_webtunnel; then
+            echo -e "  WebTunnel: ${DIM}Disabled${NC}"
+        fi
+        input_wt=""
     fi
 
     # ── MTProxy (Telegram) Prompt ──
@@ -1971,7 +2221,7 @@ prompt_relay_settings() {
             2) MTPROXY_DOMAIN="google.com" ;;
             3)
                 read -p "  Enter domain (e.g. microsoft.com): " _mtp_custom_dom < /dev/tty || true
-                MTPROXY_DOMAIN="${_mtp_custom_dom:-cloudflare.com}"
+                set_mtproxy_domain "$_mtp_custom_dom" || MTPROXY_DOMAIN="cloudflare.com"
                 ;;
             *) MTPROXY_DOMAIN="cloudflare.com" ;;
         esac
@@ -1979,15 +2229,7 @@ prompt_relay_settings() {
         echo -e "  ${DIM}MTProxy uses host networking. Choose an available port.${NC}"
         echo -e "  ${DIM}Common choices: 443, 8443, 8080, 9443${NC}"
         read -p "  Port [8443]: " _mtp_port < /dev/tty || true
-        _mtp_port="${_mtp_port:-8443}"
-        if [[ "$_mtp_port" =~ ^[0-9]+$ ]]; then
-            if ss -tln 2>/dev/null | grep -q ":${_mtp_port} " || netstat -tln 2>/dev/null | grep -q ":${_mtp_port} "; then
-                log_warn "Port ${_mtp_port} appears to be in use. You can change it later via settings."
-            fi
-            MTPROXY_PORT="$_mtp_port"
-        else
-            MTPROXY_PORT=8443
-        fi
+        set_mtproxy_port "${_mtp_port:-8443}" || MTPROXY_PORT=8443
         echo ""
         local _def_mtp_cpu="0.5"
         local _def_mtp_mem="128m"
@@ -1995,12 +2237,11 @@ prompt_relay_settings() {
         read -p "  RAM limit [${_def_mtp_mem}]: " _mtp_mem < /dev/tty || true
         [ -z "$_mtp_cpu" ] && _mtp_cpu="$_def_mtp_cpu"
         [ -z "$_mtp_mem" ] && _mtp_mem="$_def_mtp_mem"
-        [[ "$_mtp_cpu" =~ ^[0-9]+\.?[0-9]*$ ]] || _mtp_cpu="$_def_mtp_cpu"
-        [[ "$_mtp_mem" =~ ^[0-9]+[mMgG]$ ]] || _mtp_mem="$_def_mtp_mem"
+        valid_cpus "$_mtp_cpu" || _mtp_cpu="$_def_mtp_cpu"
+        valid_memory "$_mtp_mem" || _mtp_mem="$_def_mtp_mem"
         _mtp_mem=$(echo "$_mtp_mem" | tr '[:upper:]' '[:lower:]')
         MTPROXY_CPUS="$_mtp_cpu"
         MTPROXY_MEMORY="$_mtp_mem"
-        MTPROXY_SECRET=""  # Will be generated on first run
         echo -e "  MTProxy: ${GREEN}Enabled${NC} (Port: ${MTPROXY_PORT}, Domain: ${MTPROXY_DOMAIN})"
     else
         MTPROXY_ENABLED="false"
@@ -2023,7 +2264,7 @@ prompt_relay_settings() {
         done
     fi
     if [ "$RELAY_TYPE" = "none" ]; then
-        echo -e "    Mode:        ${CYAN}Proxy Only${NC}"
+        [ "$WEBTUNNEL_ENABLED" = "true" ] || echo -e "    Mode:        ${CYAN}Proxy Only${NC}"
         if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
             echo -e "    Snowflake:   ${GREEN}${SNOWFLAKE_COUNT} instance(s)${NC}"
             for _si in $(seq 1 ${SNOWFLAKE_COUNT}); do
@@ -2032,6 +2273,9 @@ prompt_relay_settings() {
         fi
         if [ "$UNBOUNDED_ENABLED" = "true" ]; then
             echo -e "    Unbounded:   ${GREEN}Enabled${NC} (CPU: ${UNBOUNDED_CPUS:-0.5}, RAM: ${UNBOUNDED_MEMORY:-256m})"
+        fi
+        if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+            echo -e "    WebTunnel:   ${GREEN}Enabled${NC} (Domain: ${WEBTUNNEL_DOMAIN}, $(webtunnel_limits))"
         fi
         if [ "$MTPROXY_ENABLED" = "true" ]; then
             echo -e "    MTProxy:     ${GREEN}Enabled${NC} (Port: ${MTPROXY_PORT}, Domain: ${MTPROXY_DOMAIN})"
@@ -2054,7 +2298,7 @@ prompt_relay_settings() {
         fi
         echo -e "    Containers:  ${GREEN}${CONTAINER_COUNT}${NC}"
         if [ "$DATA_CAP_GB" -gt 0 ] 2>/dev/null; then
-            echo -e "    Data Cap:    ${GREEN}${DATA_CAP_GB} GB/month${NC}"
+            echo -e "    Data Cap:    ${GREEN}${DATA_CAP_GB} GB/month${NC} per relay"
         else
             echo -e "    Data Cap:    ${GREEN}Unlimited${NC}"
         fi
@@ -2080,6 +2324,9 @@ prompt_relay_settings() {
         if [ "$UNBOUNDED_ENABLED" = "true" ]; then
             echo -e "    Unbounded:   ${GREEN}Enabled${NC} (CPU: ${UNBOUNDED_CPUS:-0.5}, RAM: ${UNBOUNDED_MEMORY:-256m})"
         fi
+        if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+            echo -e "    WebTunnel:   ${GREEN}Enabled${NC} (Domain: ${WEBTUNNEL_DOMAIN}, $(webtunnel_limits))"
+        fi
         if [ "$MTPROXY_ENABLED" = "true" ]; then
             echo -e "    MTProxy:     ${GREEN}Enabled${NC} (Port: ${MTPROXY_PORT}, Domain: ${MTPROXY_DOMAIN})"
         fi
@@ -2091,14 +2338,21 @@ prompt_relay_settings() {
         local _per_cpu=$(awk -v c="$_sys_cores" -v n="$CONTAINER_COUNT" 'BEGIN {v=(c>1)?(c-1)/n:0.5; if(v<0.5)v=0.5; printf "%.1f",v}')
         local _per_ram=$(awk -v r="$_sys_ram" -v n="$CONTAINER_COUNT" 'BEGIN {v=(r-512)/n; if(v<256)v=256; if(v>2048)v=2048; printf "%.0f",v}')
         # Validate values (some awk implementations return "inf" on edge cases)
-        [[ "$_per_cpu" =~ ^[0-9]+\.?[0-9]*$ ]] || _per_cpu="0.5"
+        valid_cpus "$_per_cpu" || _per_cpu="0.5"
         [[ "$_per_ram" =~ ^[0-9]+$ ]] || _per_ram="256"
         echo -e "    Resources:   ${GREEN}${_per_cpu} CPU / ${_per_ram}MB RAM${NC} per relay container"
     fi
     echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
     echo ""
 
-    read -p "  Proceed with these settings? [Y/n] " confirm < /dev/tty || true
+    if ! read -p "  Proceed with these settings? [Y/n] " confirm < /dev/tty; then
+        echo ""
+        # Ctrl+D cancels. Without any terminal, go on with the defaults (unattended install).
+        if ( : < /dev/tty ) 2>/dev/null; then
+            log_info "Cancelled. Nothing was installed."
+            exit 1
+        fi
+    fi
     if [[ "$confirm" =~ ^[Nn]$ ]]; then
         continue
     fi
@@ -2110,248 +2364,172 @@ prompt_relay_settings() {
 # Settings Management
 #═══════════════════════════════════════════════════════════════════════
 
+# Read KEY=value lines into globals without executing them. Nothing is set if any
+# line is malformed; the bad line numbers go to stderr. Accepts single quotes (what
+# we write) and what people type by hand: double quotes, no quotes, CRLF, comments.
+read_settings_file() {
+    local LC_ALL=C
+    local file="$1" line key val i n=0 bad=""
+    local -a keys=() vals=()
+    local re_sq="^([A-Z][A-Z0-9_]*)='([^']*)'[[:space:]]*(#.*)?\$"
+    local re_dq='^([A-Z][A-Z0-9_]*)="([^"$`\]*)"[[:space:]]*(#.*)?$'
+    local re_plain='^([A-Z][A-Z0-9_]*)=([A-Za-z0-9._:/@,+-]*)([[:space:]]+#.*)?$'
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        if [[ "$line" =~ $re_sq ]] || [[ "$line" =~ $re_dq ]] || [[ "$line" =~ $re_plain ]]; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+        else
+            bad+=" $n"
+            continue
+        fi
+        # Only our own settings: a file must not be able to change PATH, IFS...
+        case "$key" in
+            CONTACT_EMAIL) key="CONTACT_INFO" ;;
+            DATA_CAP) key="DATA_CAP_GB" ;;
+            RELAY_TYPE|RELAY_TYPE_[1-5]|BANDWIDTH|BANDWIDTH_[1-5]|EXIT_POLICY|EXIT_POLICY_[1-5]) ;;
+            CPUS_[1-5]|MEMORY_[1-5]|ORPORT_[1-5]|ORPORT_BASE|PT_PORT_[1-5]|PT_PORT_BASE|CONTROLPORT_BASE) ;;
+            NICKNAME|CONTACT_INFO|CONTAINER_COUNT|DATA_CAP_GB|DOCKER_CPUS|DOCKER_MEMORY|LOG_FORMAT|LOG_FILE) ;;
+            SNOWFLAKE_*|UNBOUNDED_*|WEBTUNNEL_*|MTPROXY_*|TELEGRAM_*) ;;
+            *) continue ;;
+        esac
+        keys+=("$key")
+        vals+=("$val")
+    done < "$file"
+    if [ -n "$bad" ]; then
+        echo "cannot read line(s):$bad" >&2
+        return 1
+    fi
+    # Per-container values that are no longer in the file must not linger
+    for i in 1 2 3 4 5; do
+        for key in RELAY_TYPE BANDWIDTH EXIT_POLICY CPUS MEMORY ORPORT PT_PORT; do unset "${key}_${i}"; done
+    done
+    for i in "${!keys[@]}"; do
+        printf -v "${keys[$i]}" '%s' "${vals[$i]}"
+    done
+    normalize_settings
+}
+
+# Replace values the rest of the program cannot work with
+normalize_settings() {
+    local i var
+    case "$RELAY_TYPE" in bridge|middle|exit|none) ;; *) RELAY_TYPE="bridge" ;; esac
+    [[ "$CONTAINER_COUNT" =~ ^[0-5]$ ]] || CONTAINER_COUNT=1
+    [ "$RELAY_TYPE" = "none" ] && CONTAINER_COUNT=0
+    [[ "$BANDWIDTH" == "-1" ]] || { [[ "$BANDWIDTH" =~ ^[0-9]*\.?[0-9]+$ ]] && [[ "$BANDWIDTH" =~ [1-9] ]]; } || BANDWIDTH=5
+    [[ "$DATA_CAP_GB" =~ ^[0-9]{1,7}$ ]] && DATA_CAP_GB=$((10#$DATA_CAP_GB)) || DATA_CAP_GB=0
+    validate_port "$ORPORT_BASE" || ORPORT_BASE=9001
+    validate_port "$CONTROLPORT_BASE" || CONTROLPORT_BASE=9051
+    validate_port "$PT_PORT_BASE" || PT_PORT_BASE=9100
+    case "$EXIT_POLICY" in reduced|default|full) ;; *) EXIT_POLICY="reduced" ;; esac
+    NICKNAME="${NICKNAME//[^A-Za-z0-9]/}"
+    NICKNAME="${NICKNAME:0:19}"
+    # Tor cannot read a contact with these characters
+    CONTACT_INFO="${CONTACT_INFO//[\"\\]/}"
+    for i in 1 2 3 4 5; do
+        var="RELAY_TYPE_$i"; case "${!var}" in ""|bridge|middle|exit) ;; *) printf -v "$var" '%s' "bridge" ;; esac
+        var="EXIT_POLICY_$i"; case "${!var}" in ""|reduced|default|full) ;; *) printf -v "$var" '%s' "reduced" ;; esac
+        var="ORPORT_$i"; [ -z "${!var}" ] || validate_port "${!var}" || printf -v "$var" '%s' ""
+        var="PT_PORT_$i"; [ -z "${!var}" ] || validate_port "${!var}" || printf -v "$var" '%s' ""
+        var="CPUS_$i"; [ -z "${!var}" ] || valid_cpus "${!var}" || printf -v "$var" '%s' ""
+        var="MEMORY_$i"; [ -z "${!var}" ] || valid_memory "${!var}" || printf -v "$var" '%s' ""
+    done
+    [[ "$SNOWFLAKE_COUNT" =~ ^[12]$ ]] || SNOWFLAKE_COUNT=1
+    valid_cpus "$SNOWFLAKE_CPUS" || SNOWFLAKE_CPUS="1.5"
+    valid_memory "$SNOWFLAKE_MEMORY" || SNOWFLAKE_MEMORY="512m"
+    for i in 1 2; do
+        var="SNOWFLAKE_CPUS_$i"; [ -z "${!var}" ] || valid_cpus "${!var}" || printf -v "$var" '%s' ""
+        var="SNOWFLAKE_MEMORY_$i"; [ -z "${!var}" ] || valid_memory "${!var}" || printf -v "$var" '%s' ""
+    done
+    valid_cpus "$UNBOUNDED_CPUS" || UNBOUNDED_CPUS="0.5"
+    valid_memory "$UNBOUNDED_MEMORY" || UNBOUNDED_MEMORY="256m"
+    valid_domain "$WEBTUNNEL_DOMAIN" || WEBTUNNEL_DOMAIN=""
+    [[ "$WEBTUNNEL_PATH" =~ ^[A-Za-z0-9_-]{8,64}$ ]] || WEBTUNNEL_PATH=""
+    [ "$WEBTUNNEL_WEB" = "own" ] || WEBTUNNEL_WEB="caddy"
+    [ "$WEBTUNNEL_PUBLISH" = "false" ] || WEBTUNNEL_PUBLISH="true"
+    validate_port "$WEBTUNNEL_PORT" || WEBTUNNEL_PORT=15000
+    valid_cpus "$WEBTUNNEL_CPUS" || WEBTUNNEL_CPUS="1"
+    valid_memory "$WEBTUNNEL_MEMORY" || WEBTUNNEL_MEMORY="512m"
+    validate_port "$MTPROXY_PORT" || MTPROXY_PORT=8443
+    validate_port "$MTPROXY_METRICS_PORT" || MTPROXY_METRICS_PORT=3129
+    valid_domain "$MTPROXY_DOMAIN" || MTPROXY_DOMAIN="cloudflare.com"
+    valid_cpus "$MTPROXY_CPUS" || MTPROXY_CPUS="0.5"
+    valid_memory "$MTPROXY_MEMORY" || MTPROXY_MEMORY="128m"
+    [[ "$MTPROXY_CONCURRENCY" =~ ^[1-9][0-9]{0,6}$ ]] || MTPROXY_CONCURRENCY=8192
+    [[ "$TELEGRAM_INTERVAL" =~ ^[0-9]{1,3}$ ]] && TELEGRAM_INTERVAL=$((10#$TELEGRAM_INTERVAL)) || TELEGRAM_INTERVAL=6
+    [ "$TELEGRAM_INTERVAL" -ge 1 ] || TELEGRAM_INTERVAL=6
+    # "08" and "09" are not octal numbers
+    [[ "$TELEGRAM_START_HOUR" =~ ^[0-9]{1,2}$ ]] && TELEGRAM_START_HOUR=$((10#$TELEGRAM_START_HOUR)) || TELEGRAM_START_HOUR=0
+    [ "$TELEGRAM_START_HOUR" -le 23 ] || TELEGRAM_START_HOUR=0
+}
+
+write_setting() {
+    local val="${!1}"
+    val="${val//[\'$'\n\r']/}"
+    printf "%s='%s'\n" "$1" "$val"
+}
+
 save_settings() {
+    local _tmp i key
     mkdir -p "$INSTALL_DIR"
-    local _tmp
     _tmp=$(mktemp "$INSTALL_DIR/settings.conf.XXXXXX") || { log_error "Failed to create temp file"; return 1; }
     _TMP_FILES+=("$_tmp")
 
-    # Capture current globals BEFORE load_settings overwrites them
-    # Relay settings
-    local _caller_relay_type="${RELAY_TYPE:-bridge}"
-    local _caller_nickname="${NICKNAME:-}"
-    local _caller_contact_info="${CONTACT_INFO:-}"
-    local _caller_bandwidth="${BANDWIDTH:-5}"
-    local _caller_container_count="${CONTAINER_COUNT:-1}"
-    local _caller_orport_base="${ORPORT_BASE:-9001}"
-    local _caller_controlport_base="${CONTROLPORT_BASE:-9051}"
-    local _caller_pt_port_base="${PT_PORT_BASE:-9100}"
-    local _caller_exit_policy="${EXIT_POLICY:-reduced}"
-    local _caller_data_cap_gb="${DATA_CAP_GB:-0}"
-    # Per-container relay types
-    local _caller_relay_type_1="${RELAY_TYPE_1:-}"
-    local _caller_relay_type_2="${RELAY_TYPE_2:-}"
-    local _caller_relay_type_3="${RELAY_TYPE_3:-}"
-    local _caller_relay_type_4="${RELAY_TYPE_4:-}"
-    local _caller_relay_type_5="${RELAY_TYPE_5:-}"
+    normalize_settings
+    TELEGRAM_BOT_TOKEN=$(printf '%s' "$TELEGRAM_BOT_TOKEN" | tr -cd 'A-Za-z0-9:_-')
+    TELEGRAM_CHAT_ID=$(printf '%s' "$TELEGRAM_CHAT_ID" | tr -cd 'A-Za-z0-9_-')
 
-    local _caller_snowflake_count="${SNOWFLAKE_COUNT:-1}"
-    local _caller_snowflake_cpus_1="${SNOWFLAKE_CPUS_1:-}"
-    local _caller_snowflake_memory_1="${SNOWFLAKE_MEMORY_1:-}"
-    local _caller_snowflake_cpus_2="${SNOWFLAKE_CPUS_2:-}"
-    local _caller_snowflake_memory_2="${SNOWFLAKE_MEMORY_2:-}"
-    local _caller_snowflake_enabled="${SNOWFLAKE_ENABLED:-false}"
-    local _caller_snowflake_cpus="${SNOWFLAKE_CPUS:-1.0}"
-    local _caller_snowflake_memory="${SNOWFLAKE_MEMORY:-256m}"
+    {
+        echo "# Torware Settings - v${VERSION}"
+        echo "# Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+        echo ""
+        echo "# Relay Configuration"
+        for key in RELAY_TYPE NICKNAME CONTACT_INFO BANDWIDTH CONTAINER_COUNT ORPORT_BASE CONTROLPORT_BASE \
+                   PT_PORT_BASE EXIT_POLICY DATA_CAP_GB; do write_setting "$key"; done
+        echo ""
+        echo "# Snowflake Proxy"
+        for key in SNOWFLAKE_ENABLED SNOWFLAKE_COUNT SNOWFLAKE_CPUS SNOWFLAKE_MEMORY SNOWFLAKE_CPUS_1 \
+                   SNOWFLAKE_MEMORY_1 SNOWFLAKE_CPUS_2 SNOWFLAKE_MEMORY_2; do write_setting "$key"; done
+        echo ""
+        echo "# Unbounded (Lantern) Proxy"
+        for key in UNBOUNDED_ENABLED UNBOUNDED_CPUS UNBOUNDED_MEMORY UNBOUNDED_FREDDIE UNBOUNDED_EGRESS \
+                   UNBOUNDED_TAG; do write_setting "$key"; done
+        echo ""
+        echo "# WebTunnel Bridge"
+        for key in WEBTUNNEL_ENABLED WEBTUNNEL_DOMAIN WEBTUNNEL_PATH WEBTUNNEL_WEB WEBTUNNEL_PORT WEBTUNNEL_PUBLISH \
+                   WEBTUNNEL_CPUS WEBTUNNEL_MEMORY; do write_setting "$key"; done
+        echo ""
+        echo "# MTProxy (Telegram Proxy)"
+        for key in MTPROXY_ENABLED MTPROXY_PORT MTPROXY_METRICS_PORT MTPROXY_DOMAIN MTPROXY_SECRET MTPROXY_CPUS \
+                   MTPROXY_MEMORY MTPROXY_CONCURRENCY MTPROXY_BLOCKLIST_COUNTRIES; do write_setting "$key"; done
+        echo ""
+        echo "# Telegram Integration"
+        for key in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID TELEGRAM_INTERVAL TELEGRAM_ENABLED TELEGRAM_ALERTS_ENABLED \
+                   TELEGRAM_DAILY_SUMMARY TELEGRAM_WEEKLY_SUMMARY TELEGRAM_SERVER_LABEL TELEGRAM_START_HOUR; do write_setting "$key"; done
+        echo ""
+        echo "# Docker Resource Limits (all relays; per-container overrides below)"
+        write_setting DOCKER_CPUS
+        write_setting DOCKER_MEMORY
+        [ -z "$LOG_FORMAT" ] || write_setting LOG_FORMAT
+        [ -z "$LOG_FILE" ] || write_setting LOG_FILE
+        for i in $(seq 1 "${CONTAINER_COUNT:-1}"); do
+            for key in RELAY_TYPE BANDWIDTH CPUS MEMORY ORPORT PT_PORT EXIT_POLICY; do
+                key="${key}_${i}"
+                [ -n "${!key}" ] && write_setting "$key"
+            done
+        done
+        echo "# End of settings"
+    } > "$_tmp" 2>/dev/null
 
-    # Capture Unbounded globals
-    local _caller_unbounded_enabled="${UNBOUNDED_ENABLED:-false}"
-    local _caller_unbounded_cpus="${UNBOUNDED_CPUS:-0.5}"
-    local _caller_unbounded_memory="${UNBOUNDED_MEMORY:-256m}"
-    local _caller_unbounded_freddie="${UNBOUNDED_FREDDIE:-https://freddie.iantem.io}"
-    local _caller_unbounded_egress="${UNBOUNDED_EGRESS:-wss://unbounded.iantem.io}"
-    local _caller_unbounded_tag="${UNBOUNDED_TAG:-}"
-
-    # Capture MTProxy globals
-    local _caller_mtproxy_enabled="${MTPROXY_ENABLED:-false}"
-    local _caller_mtproxy_port="${MTPROXY_PORT:-8443}"
-    local _caller_mtproxy_metrics_port="${MTPROXY_METRICS_PORT:-3129}"
-    local _caller_mtproxy_domain="${MTPROXY_DOMAIN:-cloudflare.com}"
-    local _caller_mtproxy_secret="${MTPROXY_SECRET:-}"
-    local _caller_mtproxy_cpus="${MTPROXY_CPUS:-0.5}"
-    local _caller_mtproxy_memory="${MTPROXY_MEMORY:-128m}"
-    local _caller_mtproxy_concurrency="${MTPROXY_CONCURRENCY:-8192}"
-    local _caller_mtproxy_blocklist_countries="${MTPROXY_BLOCKLIST_COUNTRIES:-}"
-
-    # Preserve existing Telegram settings on reinstall
-    local _caller_tg_token="${TELEGRAM_BOT_TOKEN:-}"
-    local _caller_tg_chat="${TELEGRAM_CHAT_ID:-}"
-    local _caller_tg_interval="${TELEGRAM_INTERVAL:-6}"
-    local _caller_tg_enabled="${TELEGRAM_ENABLED:-false}"
-    local _caller_tg_alerts="${TELEGRAM_ALERTS_ENABLED:-true}"
-    local _caller_tg_daily="${TELEGRAM_DAILY_SUMMARY:-true}"
-    local _caller_tg_weekly="${TELEGRAM_WEEKLY_SUMMARY:-true}"
-    local _caller_tg_label="${TELEGRAM_SERVER_LABEL:-}"
-    local _caller_tg_start_hour="${TELEGRAM_START_HOUR:-0}"
-
-    local _tg_token="" _tg_chat="" _tg_interval="6" _tg_enabled="false"
-    local _tg_alerts="true" _tg_daily="true" _tg_weekly="true" _tg_label="" _tg_start_hour="0"
-    if [ -f "$INSTALL_DIR/settings.conf" ]; then
-        load_settings
-        _tg_token="${TELEGRAM_BOT_TOKEN:-}"
-        _tg_chat="${TELEGRAM_CHAT_ID:-}"
-        _tg_interval="${TELEGRAM_INTERVAL:-6}"
-        _tg_enabled="${TELEGRAM_ENABLED:-false}"
-        _tg_alerts="${TELEGRAM_ALERTS_ENABLED:-true}"
-        _tg_daily="${TELEGRAM_DAILY_SUMMARY:-true}"
-        _tg_weekly="${TELEGRAM_WEEKLY_SUMMARY:-true}"
-        _tg_label="${TELEGRAM_SERVER_LABEL:-}"
-        _tg_start_hour="${TELEGRAM_START_HOUR:-0}"
+    # Keep the old file unless the new one is complete and readable
+    if [ "$(tail -n 1 "$_tmp" 2>/dev/null)" != "# End of settings" ] || ! ( read_settings_file "$_tmp" ); then
+        log_error "Could not write settings (disk full?). The previous settings were kept."
+        rm -f "$_tmp"
+        return 1
     fi
-
-    # Always use caller's current globals — they reflect the user's latest action
-    _tg_token="$_caller_tg_token"
-    _tg_chat="$_caller_tg_chat"
-    _tg_enabled="$_caller_tg_enabled"
-    _tg_interval="$_caller_tg_interval"
-    _tg_alerts="$_caller_tg_alerts"
-    _tg_daily="$_caller_tg_daily"
-    _tg_weekly="$_caller_tg_weekly"
-    _tg_label="$_caller_tg_label"
-    _tg_start_hour="$_caller_tg_start_hour"
-
-    # Restore relay globals after load_settings clobbered them
-    RELAY_TYPE="$_caller_relay_type"
-    NICKNAME="$_caller_nickname"
-    CONTACT_INFO="$_caller_contact_info"
-    BANDWIDTH="$_caller_bandwidth"
-    CONTAINER_COUNT="$_caller_container_count"
-    ORPORT_BASE="$_caller_orport_base"
-    CONTROLPORT_BASE="$_caller_controlport_base"
-    PT_PORT_BASE="$_caller_pt_port_base"
-    EXIT_POLICY="$_caller_exit_policy"
-    DATA_CAP_GB="$_caller_data_cap_gb"
-    RELAY_TYPE_1="$_caller_relay_type_1"
-    RELAY_TYPE_2="$_caller_relay_type_2"
-    RELAY_TYPE_3="$_caller_relay_type_3"
-    RELAY_TYPE_4="$_caller_relay_type_4"
-    RELAY_TYPE_5="$_caller_relay_type_5"
-
-    # Restore snowflake globals after load_settings clobbered them
-    SNOWFLAKE_COUNT="$_caller_snowflake_count"
-    SNOWFLAKE_ENABLED="$_caller_snowflake_enabled"
-    SNOWFLAKE_CPUS="$_caller_snowflake_cpus"
-    SNOWFLAKE_MEMORY="$_caller_snowflake_memory"
-    SNOWFLAKE_CPUS_1="$_caller_snowflake_cpus_1"
-    SNOWFLAKE_MEMORY_1="$_caller_snowflake_memory_1"
-    SNOWFLAKE_CPUS_2="$_caller_snowflake_cpus_2"
-    SNOWFLAKE_MEMORY_2="$_caller_snowflake_memory_2"
-
-    # Restore unbounded globals after load_settings clobbered them
-    UNBOUNDED_ENABLED="$_caller_unbounded_enabled"
-    UNBOUNDED_CPUS="$_caller_unbounded_cpus"
-    UNBOUNDED_MEMORY="$_caller_unbounded_memory"
-    UNBOUNDED_FREDDIE="$_caller_unbounded_freddie"
-    UNBOUNDED_EGRESS="$_caller_unbounded_egress"
-    UNBOUNDED_TAG="$_caller_unbounded_tag"
-
-    # Restore MTProxy globals after load_settings clobbered them
-    MTPROXY_ENABLED="$_caller_mtproxy_enabled"
-    MTPROXY_PORT="$_caller_mtproxy_port"
-    MTPROXY_METRICS_PORT="$_caller_mtproxy_metrics_port"
-    MTPROXY_DOMAIN="$_caller_mtproxy_domain"
-    MTPROXY_SECRET="$_caller_mtproxy_secret"
-    MTPROXY_CPUS="$_caller_mtproxy_cpus"
-    MTPROXY_MEMORY="$_caller_mtproxy_memory"
-    MTPROXY_CONCURRENCY="$_caller_mtproxy_concurrency"
-    MTPROXY_BLOCKLIST_COUNTRIES="$_caller_mtproxy_blocklist_countries"
-
-    # Restore ALL telegram globals after load_settings clobbered them
-    TELEGRAM_BOT_TOKEN="$_tg_token"
-    TELEGRAM_CHAT_ID="$_tg_chat"
-    TELEGRAM_ENABLED="$_tg_enabled"
-    TELEGRAM_INTERVAL="$_tg_interval"
-    TELEGRAM_ALERTS_ENABLED="$_tg_alerts"
-    TELEGRAM_DAILY_SUMMARY="$_tg_daily"
-    TELEGRAM_WEEKLY_SUMMARY="$_tg_weekly"
-    TELEGRAM_SERVER_LABEL="$_tg_label"
-    TELEGRAM_START_HOUR="$_tg_start_hour"
-
-    # Sanitize values — strip characters that could break shell sourcing
-    local _safe_contact
-    _safe_contact=$(printf '%s' "$CONTACT_INFO" | tr -d '\047\042\140\044\134')
-    local _safe_nickname
-    _safe_nickname=$(printf '%s' "$NICKNAME" | tr -cd 'A-Za-z0-9')
-    local _safe_tg_label
-    _safe_tg_label=$(printf '%s' "$_tg_label" | tr -d '\047\042\140\044\134')
-    local _safe_tg_token
-    _safe_tg_token=$(printf '%s' "$_tg_token" | tr -cd 'A-Za-z0-9:_-')
-    local _safe_tg_chat
-    _safe_tg_chat=$(printf '%s' "$_tg_chat" | tr -cd 'A-Za-z0-9_-')
-
-    cat > "$_tmp" << EOF
-# Torware Settings - v${VERSION}
-# Generated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
-
-# Relay Configuration
-RELAY_TYPE='${RELAY_TYPE}'
-NICKNAME='${_safe_nickname}'
-CONTACT_INFO='${_safe_contact}'
-BANDWIDTH='${BANDWIDTH}'
-CONTAINER_COUNT='${CONTAINER_COUNT:-1}'
-ORPORT_BASE='${ORPORT_BASE}'
-CONTROLPORT_BASE='${CONTROLPORT_BASE}'
-PT_PORT_BASE='${PT_PORT_BASE}'
-EXIT_POLICY='${EXIT_POLICY:-reduced}'
-DATA_CAP_GB='${DATA_CAP_GB:-0}'
-
-# Snowflake Proxy
-SNOWFLAKE_ENABLED='${SNOWFLAKE_ENABLED:-false}'
-SNOWFLAKE_COUNT='${SNOWFLAKE_COUNT:-1}'
-SNOWFLAKE_CPUS='${SNOWFLAKE_CPUS:-1.0}'
-SNOWFLAKE_MEMORY='${SNOWFLAKE_MEMORY:-256m}'
-SNOWFLAKE_CPUS_1='${SNOWFLAKE_CPUS_1}'
-SNOWFLAKE_MEMORY_1='${SNOWFLAKE_MEMORY_1}'
-SNOWFLAKE_CPUS_2='${SNOWFLAKE_CPUS_2}'
-SNOWFLAKE_MEMORY_2='${SNOWFLAKE_MEMORY_2}'
-
-# Unbounded (Lantern) Proxy
-UNBOUNDED_ENABLED='${UNBOUNDED_ENABLED:-false}'
-UNBOUNDED_CPUS='${UNBOUNDED_CPUS:-0.5}'
-UNBOUNDED_MEMORY='${UNBOUNDED_MEMORY:-256m}'
-UNBOUNDED_FREDDIE='${UNBOUNDED_FREDDIE:-https://freddie.iantem.io}'
-UNBOUNDED_EGRESS='${UNBOUNDED_EGRESS:-wss://unbounded.iantem.io}'
-UNBOUNDED_TAG='${UNBOUNDED_TAG}'
-
-# MTProxy (Telegram Proxy)
-MTPROXY_ENABLED='${MTPROXY_ENABLED:-false}'
-MTPROXY_PORT='${MTPROXY_PORT:-8443}'
-MTPROXY_METRICS_PORT='${MTPROXY_METRICS_PORT:-3129}'
-MTPROXY_DOMAIN='${MTPROXY_DOMAIN:-cloudflare.com}'
-MTPROXY_SECRET='${MTPROXY_SECRET}'
-MTPROXY_CPUS='${MTPROXY_CPUS:-0.5}'
-MTPROXY_MEMORY='${MTPROXY_MEMORY:-128m}'
-MTPROXY_CONCURRENCY='${MTPROXY_CONCURRENCY:-8192}'
-MTPROXY_BLOCKLIST_COUNTRIES='${MTPROXY_BLOCKLIST_COUNTRIES}'
-
-# Telegram Integration
-TELEGRAM_BOT_TOKEN='${_safe_tg_token}'
-TELEGRAM_CHAT_ID='${_safe_tg_chat}'
-TELEGRAM_INTERVAL='${_tg_interval}'
-TELEGRAM_ENABLED='${_tg_enabled}'
-TELEGRAM_ALERTS_ENABLED='${_tg_alerts}'
-TELEGRAM_DAILY_SUMMARY='${_tg_daily}'
-TELEGRAM_WEEKLY_SUMMARY='${_tg_weekly}'
-TELEGRAM_SERVER_LABEL='${_safe_tg_label}'
-TELEGRAM_START_HOUR='${_tg_start_hour}'
-
-# Docker Resource Limits (per-container overrides)
-DOCKER_CPUS=''
-DOCKER_MEMORY=''
-EOF
-
-    # Add per-container overrides (sanitize to strip quotes/shell metacharacters)
-    for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-        local rt_var="RELAY_TYPE_${i}"
-        local bw_var="BANDWIDTH_${i}"
-        local cpus_var="CPUS_${i}"
-        local mem_var="MEMORY_${i}"
-        local orport_var="ORPORT_${i}"
-        local ptport_var="PT_PORT_${i}"
-        # Relay type: only allow known values
-        if [ -n "${!rt_var}" ]; then
-            local _srt="${!rt_var}"
-            case "$_srt" in bridge|middle|exit) ;; *) _srt="bridge" ;; esac
-            echo "${rt_var}='${_srt}'" >> "$_tmp"
-        fi
-        # Numeric values: strip non-numeric/dot chars
-        if [ -n "${!bw_var}" ]; then echo "${bw_var}='$(printf '%s' "${!bw_var}" | tr -cd '0-9.\-')'" >> "$_tmp"; fi
-        if [ -n "${!cpus_var}" ]; then echo "${cpus_var}='$(printf '%s' "${!cpus_var}" | tr -cd '0-9.')'" >> "$_tmp"; fi
-        if [ -n "${!mem_var}" ]; then echo "${mem_var}='$(printf '%s' "${!mem_var}" | tr -cd '0-9a-zA-Z')'" >> "$_tmp"; fi
-        if [ -n "${!orport_var}" ]; then echo "${orport_var}='$(printf '%s' "${!orport_var}" | tr -cd '0-9')'" >> "$_tmp"; fi
-        if [ -n "${!ptport_var}" ]; then echo "${ptport_var}='$(printf '%s' "${!ptport_var}" | tr -cd '0-9')'" >> "$_tmp"; fi
-    done
-
     if ! chmod 600 "$_tmp" 2>/dev/null; then
         log_warn "Could not set permissions on settings file — check filesystem"
     fi
@@ -2361,59 +2539,28 @@ EOF
         return 1
     fi
 
-    if [ ! -f "$INSTALL_DIR/settings.conf" ]; then
-        log_error "Failed to save settings. File missing after write."
-        return 1
-    fi
-
     log_success "Settings saved"
 }
 
 load_settings() {
-    if [ -f "$INSTALL_DIR/settings.conf" ]; then
-        # Migration: Update old Freddie URL to new one (Lantern moved from Heroku)
-        if grep -q 'bf-freddie\.herokuapp\.com' "$INSTALL_DIR/settings.conf" 2>/dev/null; then
-            sed -i 's|bf-freddie\.herokuapp\.com|freddie.iantem.io|g' "$INSTALL_DIR/settings.conf" 2>/dev/null
-        fi
-        # Copy to temp file to avoid TOCTOU race between validation and parse
-        local _tmp_settings
-        _tmp_settings=$(mktemp "${TMPDIR:-/tmp}/.tor_settings.XXXXXX") || return 1
-        cp "$INSTALL_DIR/settings.conf" "$_tmp_settings" || { rm -f "$_tmp_settings"; return 1; }
-        chmod 600 "$_tmp_settings" 2>/dev/null
-        # Whitelist validation on the copy
-        if grep -vE '^\s*$|^\s*#|^[A-Za-z_][A-Za-z0-9_]*='\''[^'\'']*'\''$|^[A-Za-z_][A-Za-z0-9_]*=[0-9]+$|^[A-Za-z_][A-Za-z0-9_]*=(true|false)$' "$_tmp_settings" 2>/dev/null | grep -q .; then
-            log_error "settings.conf contains unsafe content. Refusing to load."
-            rm -f "$_tmp_settings"
-            return 1
-        fi
-        # Parse key=value explicitly instead of sourcing (safer)
-        local key val line
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            # Skip empty lines and comments
-            [[ "$line" =~ ^[[:space:]]*$ ]] && continue
-            [[ "$line" =~ ^[[:space:]]*# ]] && continue
-            # Match single-quoted string: VAR='value'
-            if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=\'([^\']*)\' ]]; then
-                key="${BASH_REMATCH[1]}"
-                val="${BASH_REMATCH[2]}"
-            # Match numeric: VAR=123
-            elif [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=([0-9]+)$ ]]; then
-                key="${BASH_REMATCH[1]}"
-                val="${BASH_REMATCH[2]}"
-            # Match boolean: VAR=true or VAR=false
-            elif [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(true|false)$ ]]; then
-                key="${BASH_REMATCH[1]}"
-                val="${BASH_REMATCH[2]}"
-            else
-                continue
-            fi
-            # Use declare -g to set variable in global scope safely
-            declare -g "$key=$val"
-        done < "$_tmp_settings"
-        rm -f "$_tmp_settings"
-        # Sync loaded values to CONFIG array
-        config_sync_from_globals
+    [ -f "$INSTALL_DIR/settings.conf" ] || return 0
+    if [ ! -r "$INSTALL_DIR/settings.conf" ]; then
+        log_error "Cannot read $INSTALL_DIR/settings.conf (run with sudo)"
+        return 1
     fi
+    # Migration: Update old Freddie URL to new one (Lantern moved from Heroku)
+    if grep -q 'bf-freddie\.herokuapp\.com' "$INSTALL_DIR/settings.conf" 2>/dev/null; then
+        sed -i 's|bf-freddie\.herokuapp\.com|freddie.iantem.io|g' "$INSTALL_DIR/settings.conf" 2>/dev/null
+    fi
+    local _why
+    if ! _why=$(read_settings_file "$INSTALL_DIR/settings.conf" 2>&1); then
+        log_error "Refusing to load $INSTALL_DIR/settings.conf: ${_why}"
+        log_error "Each line must look like KEY='value'. Fix the file, then try again."
+        return 1
+    fi
+    read_settings_file "$INSTALL_DIR/settings.conf"
+    # Sync loaded values to CONFIG array
+    config_sync_from_globals
 }
 
 #═══════════════════════════════════════════════════════════════════════
@@ -2429,14 +2576,193 @@ get_docker_image() {
     esac
 }
 
+# Checksum of everything a container is created from. It is stored as a label, so
+# "start" can tell whether an existing container still matches the settings.
+container_config_id() {
+    local kind="$1" i="${2:-1}" image
+    case "$kind" in
+        relay) image=$(get_docker_image "$i") ;;
+        snowflake) image="$SNOWFLAKE_IMAGE" ;;
+        unbounded) image="$UNBOUNDED_IMAGE" ;;
+        webtunnel) image="$WEBTUNNEL_IMAGE" ;;
+        web) image="$WEBTUNNEL_WEB_IMAGE" ;;
+        mtproxy) image="$MTPROXY_IMAGE" ;;
+    esac
+    # The ID changes when a newer image was downloaded under the same name
+    image+="@$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null)"
+    case "$kind" in
+        relay)
+            echo "$image|$(get_container_relay_type "$i")|$(get_container_nickname "$i")|$CONTACT_INFO|$(get_container_orport "$i")|$(get_container_controlport "$i")|$(get_container_ptport "$i")|$(get_container_bandwidth "$i")|$(get_relay_cpus "$i")|$(get_relay_memory "$i")|$DATA_CAP_GB|$(get_container_exit_policy "$i")"
+            ;;
+        snowflake) echo "$image|$(get_snowflake_metrics_port "$i")|$(get_snowflake_cpus "$i")|$(get_snowflake_memory "$i")" ;;
+        unbounded) echo "$image|$UNBOUNDED_CPUS|$UNBOUNDED_MEMORY|$UNBOUNDED_FREDDIE|$UNBOUNDED_EGRESS|$UNBOUNDED_TAG" ;;
+        webtunnel) echo "$image|$WEBTUNNEL_DOMAIN|$WEBTUNNEL_PATH|$WEBTUNNEL_WEB|$WEBTUNNEL_PORT|$WEBTUNNEL_PUBLISH|$(get_container_nickname webtunnel)|$CONTACT_INFO|$(get_container_bandwidth webtunnel)|$DATA_CAP_GB|$WEBTUNNEL_CPUS|$WEBTUNNEL_MEMORY" ;;
+        web) echo "$image|$(webtunnel_caddyfile)" ;;
+        mtproxy) echo "$image|$MTPROXY_PORT|$MTPROXY_METRICS_PORT|$MTPROXY_DOMAIN|$MTPROXY_SECRET|$MTPROXY_CPUS|$MTPROXY_MEMORY|$MTPROXY_CONCURRENCY|$MTPROXY_BLOCKLIST_COUNTRIES" ;;
+    esac | cksum | awk '{print $1}'
+}
+
+container_is_current() {
+    local cname="$1"
+    [ "$(docker inspect -f '{{index .Config.Labels "torware.config"}}' "$cname" 2>/dev/null)" = "$(container_config_id "$2" "${3:-1}")" ]
+}
+
+# Start a container that already exists. Fails if it must be (re)created.
+start_existing_container() {
+    local cname="$1"
+    container_is_current "$cname" "$2" "${3:-1}" || return 1
+    if container_running "$cname"; then
+        log_info "$cname is already running"
+        return 0
+    fi
+    docker start "$cname" >/dev/null 2>&1 || return 1
+    log_success "$cname started"
+}
+
+stop_container() {
+    local cname="$1" seconds="${2:-10}"
+    container_exists "$cname" || return 0
+    [ "$(docker inspect -f '{{.State.Status}}' "$cname" 2>/dev/null)" = "exited" ] && return 0
+    if docker stop -t "$seconds" "$cname" >/dev/null 2>&1; then
+        log_success "$cname stopped"
+    else
+        log_error "Could not stop $cname"
+        return 1
+    fi
+}
+
+# Have the image before the old container is removed, so that a failed download
+# never takes a working relay down
+ensure_image() {
+    docker image inspect "$1" &>/dev/null && return 0
+    log_info "Downloading $1..."
+    docker pull "$1" || { log_error "Failed to pull $1. Check your internet connection."; return 1; }
+}
+
+# Newer image if there is one, the local one if the registry cannot be reached
+refresh_image() {
+    log_info "Checking for a newer $1..."
+    docker pull "$1" >/dev/null 2>&1 && return 0
+    if docker image inspect "$1" &>/dev/null; then
+        log_warn "Could not check for a newer $1; using the local copy"
+        return 0
+    fi
+    ensure_image "$1"
+}
+
+get_relay_cpus() {
+    local cpus
+    cpus=$(get_container_cpus "$1")
+    cpus="${cpus:-$DOCKER_CPUS}"
+    if [ -z "$cpus" ]; then
+        # Reserve 1 core for the host, split the rest among containers (min 0.5 per container)
+        cpus=$(awk -v c="$(get_cpu_cores)" -v n="${CONTAINER_COUNT:-1}" 'BEGIN {if(n<1)n=1; v=(c>1)?(c-1)/n:0.5; if(v<0.5)v=0.5; printf "%.1f",v}')
+    fi
+    valid_cpus "$cpus" || cpus="0.5"
+    clamp_cpus "$cpus"
+}
+
+get_relay_memory() {
+    local mem
+    mem=$(get_container_memory "$1")
+    mem="${mem:-$DOCKER_MEMORY}"
+    if [ -z "$mem" ]; then
+        # Reserve 512MB for host, split rest among containers (min 256MB, max 2GB per container)
+        mem=$(awk -v r="$(get_ram_mb)" -v n="${CONTAINER_COUNT:-1}" 'BEGIN {if(n<1)n=1; v=(r-512)/n; if(v<256)v=256; if(v>2048)v=2048; printf "%dm",int(v/64)*64}')
+    fi
+    valid_memory "$mem" || mem="256m"
+    echo "$mem"
+}
+
+# "bridge", "relay" (middle/exit), or nothing if the volume holds no identity
+get_volume_kind() {
+    docker volume inspect "$1" &>/dev/null || return 0
+    docker run --rm -v "$1:/data:ro" alpine sh -c '
+        [ -f /data/keys/secret_id_key ] || exit 0
+        [ -d /data/pt_state ] && echo bridge || echo relay' 2>/dev/null || echo unknown
+}
+
+backup_prefix() {
+    [ "$1" = "webtunnel" ] && echo "tor_keys_webtunnel" || echo "tor_keys_relay$1"
+}
+
+# Save the identity in a relay's volume to a file, and print the file name
+backup_relay_volume() {
+    local idx="$1"
+    local vname backup_file
+    vname=$(get_volume_name "$idx")
+    backup_file="$BACKUP_DIR/$(backup_prefix "$idx")_$(date '+%Y%m%d_%H%M%S').tar.gz"
+    mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR" 2>/dev/null
+    ( umask 077; docker run --rm -v "${vname}:/data:ro" alpine \
+        sh -c 'cd /data && [ -f keys/secret_id_key ] && tar -czf - $(ls -d keys fingerprint fingerprint-ed25519 pt_state state webtunnel-url 2>/dev/null)' \
+        > "$backup_file" 2>/dev/null )
+    # Only a file that has the key in it is a backup
+    local list
+    if list=$(tar -tzf "$backup_file" 2>/dev/null) && grep -qx 'keys/secret_id_key' <<< "$list"; then
+        echo "$backup_file"
+    else
+        rm -f "$backup_file"
+        return 1
+    fi
+}
+
+# Make the volume usable by the image that is about to run
+prepare_relay_volume() {
+    local idx="$1" image="$2"
+    local vname want have owner
+    vname=$(get_volume_name "$idx")
+    want="relay"
+    [ "$(get_container_relay_type "$idx")" = "bridge" ] && want="bridge"
+    ensure_image alpine:latest || return 1
+
+    have=$(get_volume_kind "$vname")
+    if [ "$have" = "unknown" ]; then
+        log_error "Could not look into volume $vname. Nothing was changed."
+        return 1
+    fi
+    if [ -n "$have" ] && [ "$have" != "$want" ]; then
+        # A bridge that comes back with the keys of a public relay (or the other way
+        # round) links the secret bridge address to a public identity
+        local saved
+        log_warn "Relay $idx changes from ${have} to ${want}: it needs a new identity."
+        if ! saved=$(backup_relay_volume "$idx"); then
+            log_error "Could not back up the old identity of relay $idx. Nothing was changed."
+            return 1
+        fi
+        log_info "Old identity saved: $saved"
+        docker rm -f "$(get_container_name "$idx")" >/dev/null 2>&1 || true
+        # The container that made the backup may need a moment to go away
+        local try
+        for try in 1 2 3 4 5; do
+            docker volume rm "$vname" >/dev/null 2>&1 && break
+            sleep 1
+        done
+        if docker volume inspect "$vname" &>/dev/null; then
+            log_error "Could not reset volume $vname. Is another container using it?"
+            return 1
+        fi
+        clear_relay_cache "$idx"
+    fi
+
+    docker volume create "$vname" >/dev/null 2>&1 || { log_error "Could not create volume $vname"; return 1; }
+    # The two images run Tor under different user IDs. Tor refuses a data directory it does not own.
+    owner=$(docker run --rm --entrypoint sh "$image" -c 'echo "$(id -u):$(id -g)"' 2>/dev/null)
+    [[ "$owner" =~ ^[0-9]+:[0-9]+$ ]] || return 0
+    docker run --rm -v "${vname}:/data" alpine sh -c '
+        [ "$(stat -c %u:%g /data)" = "$1" ] && [ -z "$(find /data ! -user "${1%:*}" | head -n 1)" ] && exit 0
+        chown -R "$1" /data && chmod 700 /data' -- "$owner" >/dev/null 2>&1 || log_warn "Could not set the owner of $vname"
+}
+
 run_relay_container() {
     local idx=$1
+    [ "$idx" != "webtunnel" ] || { run_webtunnel_container; return; }
     local cname=$(get_container_name $idx)
     local vname=$(get_volume_name $idx)
     local orport=$(get_container_orport $idx)
     local controlport=$(get_container_controlport $idx)
     local ptport=$(get_container_ptport $idx)
     local image=$(get_docker_image $idx)
+    local rtype=$(get_container_relay_type $idx)
 
     # Validate ports
     if ! validate_port "$orport" || ! validate_port "$controlport" || ! validate_port "$ptport"; then
@@ -2444,85 +2770,69 @@ run_relay_container() {
         return 1
     fi
 
-    # Generate torrc for this container (only needed for middle/exit — bridges use env vars)
-    local rtype=$(get_container_relay_type $idx)
-    if [ "$rtype" != "bridge" ]; then
-        generate_torrc $idx
+    ensure_image "$image" || return 1
+
+    # Needed for the data volume. Get it while the old container is still running.
+    ensure_image alpine:latest || return 1
+
+    # Stop the old container first: it holds the ports and the data
+    local was_running=false
+    container_running "$cname" && was_running=true
+    stop_container "$cname" 35 >/dev/null
+    if ! prepare_relay_volume "$idx" "$image"; then
+        [ "$was_running" = "true" ] && docker start "$cname" >/dev/null 2>&1 && log_info "$cname runs again as before."
+        return 1
     fi
+    docker rm -f "$cname" >/dev/null 2>&1 || true
+    clear_relay_cache "$idx"
 
-    # Remove existing container
-    docker rm -f "$cname" 2>/dev/null || true
-
-    # Ensure volume exists
-    docker volume create "$vname" 2>/dev/null || true
-
-    # Resource limits (use arrays for safe word splitting)
-    local resource_args=()
-    local cpus=$(get_container_cpus $idx)
-    local mem=$(get_container_memory $idx)
-    # Auto-calculate defaults if not explicitly set
-    if [ -z "$cpus" ] && [ -z "$DOCKER_CPUS" ]; then
-        local _sys_cores=$(get_cpu_cores)
-        local _count=${CONTAINER_COUNT:-1}
-        # Reserve 1 core for the host, split the rest among containers (min 0.5 per container)
-        cpus=$(awk -v c="$_sys_cores" -v n="$_count" 'BEGIN {v=(c>1)?(c-1)/n:0.5; if(v<0.5)v=0.5; printf "%.1f",v}')
-        # Validate cpus is a valid number (some awk implementations return "inf" on edge cases)
-        if ! [[ "$cpus" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-            cpus="0.5"
+    local p
+    for p in "$orport" "$controlport" $([ "$rtype" = "bridge" ] && echo "$ptport"); do
+        if port_in_use "$p"; then
+            log_error "Port $p for $cname is already in use by another program. Free it, or change the port in $INSTALL_DIR/settings.conf."
+            return 1
         fi
-    elif [ -z "$cpus" ] && [ -n "$DOCKER_CPUS" ]; then
-        cpus="$DOCKER_CPUS"
-    fi
-    if [ -z "$mem" ] && [ -z "$DOCKER_MEMORY" ]; then
-        local _sys_ram=$(get_ram_mb)
-        local _count=${CONTAINER_COUNT:-1}
-        # Reserve 512MB for host, split rest among containers (min 256MB, max 2GB per container)
-        local _per_mb=$(awk -v r="$_sys_ram" -v n="$_count" 'BEGIN {v=(r-512)/n; if(v<256)v=256; if(v>2048)v=2048; printf "%.0f",v}')
-        # Validate memory is a valid number
-        if [[ "$_per_mb" =~ ^[0-9]+$ ]]; then
-            mem="${_per_mb}m"
-        else
-            mem="256m"
-        fi
-    elif [ -z "$mem" ] && [ -n "$DOCKER_MEMORY" ]; then
-        mem="$DOCKER_MEMORY"
-    fi
-    [ -n "$cpus" ] && resource_args+=(--cpus "$cpus")
-    [ -n "$mem" ] && resource_args+=(--memory "$mem")
+    done
 
-    local torrc_path="$CONTAINERS_DIR/relay-${idx}/torrc"
-
-    # Compute bandwidth in bytes/sec for env vars
-    local bw=$(get_container_bandwidth $idx)
-    local bw_bytes=""
-    if [ "$bw" != "-1" ] && [ -n "$bw" ]; then
-        bw_bytes=$(awk -v b="$bw" 'BEGIN {printf "%.0f", b * 125000}')
-    fi
-
-    # Detect public IP for Address directive (critical for NAT/cloud providers)
-    local public_ip
-    public_ip=$(get_public_ip)
+    local common_args=(
+        --name "$cname"
+        --restart unless-stopped
+        --log-opt max-size=15m
+        --log-opt max-file=3
+        --label "torware.config=$(container_config_id relay "$idx")"
+        --cpus "$(get_relay_cpus "$idx")"
+        --memory "$(get_relay_memory "$idx")"
+        --stop-timeout 35
+        -v "${vname}:/var/lib/tor"
+        # NOTE: --network host is required for Tor relays: ORPort must bind directly on the
+        # host interface, and ControlPort must be reachable on localhost.
+        --network host
+        --health-interval=60s
+        --health-timeout=10s
+        --health-retries=3
+        --health-start-period=120s
+    )
 
     if [ "$rtype" = "bridge" ]; then
-        # For the official bridge image, use environment variables
-        # Enable ControlPort via OBFS4V_ env vars for monitoring
-        local bw_env=()
+        # The official bridge image is configured with environment variables (OBFS4V_*), not a torrc
+        rm -f "$CONTAINERS_DIR/relay-${idx}/torrc"
+        local bw_bytes env_args=()
+        bw_bytes=$(get_container_bw_bytes "$idx")
         if [ -n "$bw_bytes" ]; then
-            bw_env=(-e "OBFS4V_BandwidthRate=${bw_bytes}" -e "OBFS4V_BandwidthBurst=$((bw_bytes * 2))")
+            env_args+=(-e "OBFS4V_BandwidthRate=${bw_bytes}" -e "OBFS4V_BandwidthBurst=$((bw_bytes * 2))")
         fi
-        local addr_env=()
-        if [ -n "$public_ip" ]; then
-            addr_env=(-e "OBFS4V_Address=${public_ip}")
+        if [ "${DATA_CAP_GB:-0}" -gt 0 ] 2>/dev/null; then
+            env_args+=(-e "OBFS4V_AccountingMax=${DATA_CAP_GB} GB" -e "OBFS4V_AccountingRule=sum" -e "OBFS4V_AccountingStart=month 1 00:00")
         fi
-        # NOTE: --network host is required for Tor relays: ORPort must bind directly on the
-        # host interface, and ControlPort cookie auth requires shared localhost access.
-        if ! docker run -d \
-            --name "$cname" \
-            --restart unless-stopped \
-            --log-opt max-size=15m \
-            --log-opt max-file=3 \
-            -v "${vname}:/var/lib/tor" \
-            --network host \
+        # Public IP for the Address directive (critical for NAT/cloud providers)
+        if load_public_ip; then
+            env_args+=(-e "OBFS4V_Address=${_PUBLIC_IP}")
+        fi
+        # --init with the process group setting passes the stop signal on to Tor.
+        # Without it the start script swallows the signal and Tor is killed.
+        if ! docker run -d "${common_args[@]}" \
+            --init \
+            -e "TINI_KILL_PROCESS_GROUP=1" \
             -e "OR_PORT=${orport}" \
             -e "PT_PORT=${ptport}" \
             -e "EMAIL=${CONTACT_INFO}" \
@@ -2530,36 +2840,20 @@ run_relay_container() {
             -e "OBFS4_ENABLE_ADDITIONAL_VARIABLES=1" \
             -e "OBFS4V_ControlPort=127.0.0.1:${controlport}" \
             -e "OBFS4V_CookieAuthentication=1" \
-            --health-cmd "nc -z 127.0.0.1 ${controlport} || exit 1" \
-            --health-interval=60s \
-            --health-timeout=10s \
-            --health-retries=3 \
-            --health-start-period=120s \
-            "${bw_env[@]}" \
-            "${addr_env[@]}" \
-            "${resource_args[@]}" \
-            "$image"; then
+            --health-cmd "bash -c '</dev/tcp/127.0.0.1/${controlport}'" \
+            "${env_args[@]}" \
+            "$image" >/dev/null; then
             log_error "Failed to start $cname (bridge)"
             return 1
         fi
     else
-        # For middle/exit relays, mount our custom torrc
-        # NOTE: --network host required for Tor ORPort binding and ControlPort cookie auth
-        if ! docker run -d \
-            --name "$cname" \
-            --restart unless-stopped \
-            --log-opt max-size=15m \
-            --log-opt max-file=3 \
-            -v "${vname}:/var/lib/tor" \
-            -v "${torrc_path}:/etc/tor/torrc:ro" \
-            --network host \
+        # For middle/exit relays, mount our custom torrc. Docker makes a folder if the file was missing.
+        [ ! -d "$CONTAINERS_DIR/relay-${idx}/torrc" ] || rmdir "$CONTAINERS_DIR/relay-${idx}/torrc" 2>/dev/null
+        generate_torrc $idx
+        if ! docker run -d "${common_args[@]}" \
+            -v "$CONTAINERS_DIR/relay-${idx}/torrc:/etc/tor/torrc:ro" \
             --health-cmd "nc -z 127.0.0.1 ${controlport} || exit 1" \
-            --health-interval=60s \
-            --health-timeout=10s \
-            --health-retries=3 \
-            --health-start-period=120s \
-            "${resource_args[@]}" \
-            "$image"; then
+            "$image" >/dev/null; then
             log_error "Failed to start $cname (relay)"
             return 1
         fi
@@ -2568,156 +2862,197 @@ run_relay_container() {
     log_success "$cname started (ORPort: $orport, ControlPort: $controlport)"
 }
 
+# Remove what an earlier, different setup left running
+remove_unused_containers() {
+    local i cname
+    for i in 1 2 3 4 5; do
+        cname=$(get_container_name "$i")
+        if [ "$i" -gt "${CONTAINER_COUNT:-1}" ] && container_exists "$cname"; then
+            log_info "Removing $cname (no longer configured; its keys stay in volume $(get_volume_name "$i"))"
+            stop_container "$cname" 35 >/dev/null
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            clear_relay_cache "$i"
+        fi
+    done
+    for i in 1 2; do
+        [ "$SNOWFLAKE_ENABLED" = "true" ] && [ "$i" -le "${SNOWFLAKE_COUNT:-1}" ] && continue
+        remove_own_container "$(get_snowflake_name "$i")"
+    done
+    [ "$UNBOUNDED_ENABLED" = "true" ] || remove_own_container "$UNBOUNDED_CONTAINER"
+    [ "$MTPROXY_ENABLED" = "true" ] || remove_own_container "$MTPROXY_CONTAINER"
+    if [ "$WEBTUNNEL_ENABLED" != "true" ] && container_exists "$WEBTUNNEL_CONTAINER"; then
+        log_info "Removing $WEBTUNNEL_CONTAINER (disabled; its keys stay in volume $(get_volume_name webtunnel))"
+        remove_webtunnel_containers
+    elif [ "$WEBTUNNEL_WEB" = "own" ]; then
+        docker rm -f "$WEBTUNNEL_WEB_CONTAINER" >/dev/null 2>&1 || true
+    fi
+}
+
+# Proxy names are generic ("snowflake-proxy"): only remove what Torware created
+# Proxy containers have common names. Ours have our label, or (made by v1.1) our volumes or files.
+is_own_container() {
+    local info
+    info=$(docker inspect -f '{{index .Config.Labels "torware.config"}}|{{range .Mounts}}{{.Name}}|{{.Source}}|{{end}}{{.Config.Image}}|' "$1" 2>/dev/null) || return 1
+    [[ "$info" == \|* ]] || return 0
+    [[ "$info" == *"|snowflake-data"* || "$info" == *"|$UNBOUNDED_VOLUME|"* || "$info" == *"|$INSTALL_DIR/mtproxy/"* ]]
+}
+
+remove_own_container() {
+    is_own_container "$1" || return 0
+    log_info "Removing $1 (disabled)"
+    docker rm -f "$1" >/dev/null 2>&1 || true
+}
+
 run_all_containers() {
-    local count=${CONTAINER_COUNT:-1}
+    local count=${CONTAINER_COUNT:-1} i rc=0
+    [ "$RELAY_TYPE" = "none" ] && count=0
+
+    remove_unused_containers
 
     # Proxy-only mode: skip relay containers entirely
-    if [ "$count" -le 0 ] 2>/dev/null || [ "$RELAY_TYPE" = "none" ]; then
-        log_info "Starting Torware (proxy-only mode)..."
-        run_all_snowflake_containers
-        run_unbounded_container
-        run_mtproxy_container
-        local _any_proxy=false
-        is_snowflake_running && _any_proxy=true
-        is_unbounded_running && _any_proxy=true
-        is_mtproxy_running && _any_proxy=true
-        if [ "$_any_proxy" = "true" ]; then
-            log_success "Proxy containers started"
-        else
-            log_error "No proxy containers started"
-            exit 1
+    if [ "$count" -le 0 ]; then
+        log_info "Starting Torware (no relay with ports of its own)..."
+        run_all_proxies || rc=1
+        if is_snowflake_running || is_unbounded_running || is_mtproxy_running || is_webtunnel_running; then
+            [ "$WEBTUNNEL_ENABLED" != "true" ] || wait_for_relays || rc=1
+            [ "$rc" -eq 0 ] && log_success "Containers started" || log_error "Not everything started. See the messages above."
+            return $rc
         fi
-        return 0
+        log_error "Nothing started"
+        return 1
     fi
 
     log_info "Starting Torware ($count container(s))..."
 
     # Pull required images (may need both bridge and relay images for mixed types)
-    local needs_bridge=false needs_relay=false
+    local images=""
     for i in $(seq 1 $count); do
-        local rt=$(get_container_relay_type $i)
-        [ "$rt" = "bridge" ] && needs_bridge=true || needs_relay=true
+        images+="$(get_docker_image $i)"$'\n'
     done
-    if [ "$needs_bridge" = "true" ]; then
-        log_info "Pulling bridge image ($BRIDGE_IMAGE)..."
-        if ! docker pull "$BRIDGE_IMAGE"; then
-            log_error "Failed to pull bridge image. Check your internet connection."
-            exit 1
-        fi
-    fi
-    if [ "$needs_relay" = "true" ]; then
-        log_info "Pulling relay image ($RELAY_IMAGE)..."
-        if ! docker pull "$RELAY_IMAGE"; then
-            log_error "Failed to pull relay image. Check your internet connection."
-            exit 1
-        fi
-    fi
-
-    # Pull Alpine image used for cookie auth reading
-    log_info "Pulling utility image (alpine:latest)..."
-    docker pull alpine:latest 2>/dev/null || log_warn "Could not pre-pull alpine image (cookie auth may be slower on first use)"
+    while read -r i; do
+        [ -z "$i" ] || refresh_image "$i" || return 1
+    done < <(printf '%s' "$images" | sort -u)
+    ensure_image alpine:latest || return 1
 
     for i in $(seq 1 $count); do
-        run_relay_container $i
+        run_relay_container $i || rc=1
     done
 
-    # Start Snowflake proxy if enabled
-    run_all_snowflake_containers
+    if ! run_all_proxies; then
+        log_warn "A proxy did not start. The relays are not affected."
+        # This one is a Tor bridge, not an extra
+        [ "$WEBTUNNEL_ENABLED" != "true" ] || is_webtunnel_running || rc=1
+    fi
 
-    # Start Unbounded proxy if enabled
-    run_unbounded_container
+    wait_for_relays || rc=1
+    apply_relay_family
 
-    # Wait for relay container to be running and bootstrapping
-    local _retries=0
-    local _max_retries=12
-    local _relay_started=false
-    local _cname=$(get_container_name 1)
-    while [ $_retries -lt $_max_retries ]; do
-        sleep 5
-        # Check if container is running or restarting
-        if docker ps -a --format '{{.Names}} {{.Status}}' | grep -q "^${_cname} "; then
-            local _status=$(docker ps -a --format '{{.Status}}' --filter "name=^${_cname}$" | head -1)
-            # Check logs for bootstrap progress
-            local _logs=$(docker logs "$_cname" 2>&1 | tail -20)
-            if echo "$_logs" | grep -q "Bootstrapped 100%"; then
-                _relay_started=true
-                break
-            elif echo "$_logs" | grep -q "Bootstrapped"; then
-                local _pct=$(echo "$_logs" | sed -n 's/.*Bootstrapped \([0-9]*\).*/\1/p' | tail -1)
-                log_info "Relay bootstrapping... ${_pct}%"
-            fi
-            # If container is running (not crashed), keep waiting
-            if docker ps --format '{{.Names}}' | grep -q "^${_cname}$"; then
-                : # still running, keep waiting
-            elif echo "$_status" | grep -qi "exited"; then
-                log_error "Tor relay container exited unexpectedly"
-                docker logs "$_cname" 2>&1 | tail -10
-                exit 1
-            fi
-        fi
-        _retries=$((_retries + 1))
-    done
-    if [ "$_relay_started" = "true" ] || docker ps --format '{{.Names}}' | grep -q "^${_cname}$"; then
+    if [ "$rc" -eq 0 ]; then
         local bw_display="$BANDWIDTH Mbps"
         [ "$BANDWIDTH" = "-1" ] && bw_display="Unlimited"
         log_success "Settings: default_type=$RELAY_TYPE, bandwidth=$bw_display, containers=$count"
-        if [ "$SNOWFLAKE_ENABLED" = "true" ] && is_snowflake_running; then
-            log_success "Snowflake proxy: running (WebRTC transport)"
-        fi
-    else
-        log_error "Tor relay failed to start"
-        docker logs "$_cname" 2>&1 | tail -10
-        exit 1
     fi
+    return $rc
+}
+
+run_all_proxies() {
+    local rc=0
+    run_all_snowflake_containers || rc=1
+    run_unbounded_container || rc=1
+    # MTProxy first: if it moves away from port 443, WebTunnel can have it
+    run_mtproxy_container || rc=1
+    run_webtunnel_container || rc=1
+    return $rc
+}
+
+# Wait up to a minute for the relays to connect to the Tor network. Slow is fine
+# (the relay keeps trying); a container that crashes is an error.
+wait_for_relays() {
+    local i cname state pct last="" line rc=0 try pending
+    for try in $(seq 1 20); do
+        pending=0
+        line=""
+        for i in $(relay_ids); do
+            cname=$(get_container_name "$i")
+            state=$(docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$cname" 2>/dev/null) || continue
+            if [ "${state#* }" -ge 2 ] || [[ "$state" == exited* ]]; then
+                log_error "$cname keeps stopping. Its last messages:"
+                docker logs --tail 10 "$cname" 2>&1
+                return 1
+            fi
+            pct=$(docker logs "$cname" 2>&1 | sed -n 's/.*Bootstrapped \([0-9]*\)%.*/\1/p' | tail -1)
+            [ "$pct" = "100" ] || pending=1
+            line+=" ${cname}: ${pct:-0}%"
+        done
+        if [ -n "$line" ] && [ "$line" != "$last" ]; then
+            log_info "Connecting to Tor...${line}"
+            last="$line"
+        fi
+        [ "$pending" -eq 0 ] && return 0
+        sleep 3
+    done
+    log_warn "Still connecting to the Tor network. This can take some minutes; check with: torware health"
+    return $rc
 }
 
 start_relay() {
-    local count=${CONTAINER_COUNT:-1}
-    for i in $(seq 1 $count); do
-        local cname=$(get_container_name $i)
-        if docker ps -a --format '{{.Names}}' | grep -q "^${cname}$"; then
-            if docker start "$cname" 2>/dev/null; then
-                log_success "$cname started"
-            else
-                log_error "Failed to start $cname, recreating..."
-                run_relay_container $i
-            fi
-        else
-            run_relay_container $i
-        fi
+    local i rc=0
+    [ "$RELAY_TYPE" = "none" ] && return 0
+    for i in $(seq 1 "${CONTAINER_COUNT:-1}"); do
+        start_existing_container "$(get_container_name $i)" relay $i || run_relay_container $i || rc=1
     done
+    apply_relay_family
+    return $rc
 }
 
 stop_relay() {
-    log_info "Stopping Tor relay containers..."
-    for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-        local cname=$(get_container_name $i)
-        if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
-            docker stop --timeout 30 "$cname" 2>/dev/null || true
-            log_success "$cname stopped"
-        fi
+    local i rc=0
+    for i in $(seq 1 "${CONTAINER_COUNT:-1}"); do
+        stop_container "$(get_container_name $i)" 35 || rc=1
     done
+    return $rc
 }
 
 restart_relay() {
+    local i rc=0
+    [ "$RELAY_TYPE" = "none" ] && return 0
     log_info "Restarting Tor relay containers..."
-    local count=${CONTAINER_COUNT:-1}
-    for i in $(seq 1 $count); do
-        local cname=$(get_container_name $i)
-
-        # Regenerate torrc in case settings changed (only for non-bridge; bridges use env vars)
-        local _rtype=$(get_container_relay_type $i)
-        if [ "$_rtype" != "bridge" ]; then
-            generate_torrc $i
-        fi
-
-        # Check if container exists
-        if docker ps -a --format '{{.Names}}' | grep -q "^${cname}$"; then
-            docker rm -f "$cname" 2>/dev/null || true
-        fi
-
-        run_relay_container $i
+    for i in $(seq 1 "${CONTAINER_COUNT:-1}"); do
+        run_relay_container $i || rc=1
     done
+    apply_relay_family
+    return $rc
+}
+
+# Relays and proxies together. One failure does not keep the others from starting.
+start_all() {
+    local rc=0
+    remove_unused_containers
+    start_relay || rc=1
+    start_snowflake_container || rc=1
+    start_unbounded_container || rc=1
+    start_mtproxy_container || rc=1
+    start_webtunnel_container || rc=1
+    return $rc
+}
+
+stop_all() {
+    local rc=0
+    log_info "Stopping all Torware containers..."
+    stop_relay || rc=1
+    stop_snowflake_container || rc=1
+    stop_unbounded_container || rc=1
+    stop_webtunnel_container || rc=1
+    stop_mtproxy_container || rc=1
+    return $rc
+}
+
+restart_all() {
+    local rc=0
+    remove_unused_containers
+    restart_relay || rc=1
+    run_all_proxies || rc=1
+    return $rc
 }
 
 #═══════════════════════════════════════════════════════════════════════
@@ -2738,37 +3073,31 @@ run_snowflake_container() {
 
     log_info "Starting Snowflake proxy ($cname)..."
 
-    # Pull image if not already cached locally
-    if ! docker image inspect "$SNOWFLAKE_IMAGE" &>/dev/null; then
-        if ! docker pull "$SNOWFLAKE_IMAGE"; then
-            log_error "Failed to pull Snowflake image."
-            return 1
-        fi
-    fi
+    ensure_image "$SNOWFLAKE_IMAGE" || return 1
 
     # Remove existing
-    docker rm -f "$cname" 2>/dev/null || true
+    docker rm -f "$cname" >/dev/null 2>&1 || true
 
     # Ensure volume exists for data persistence
-    docker volume create "$vname" 2>/dev/null || true
+    docker volume create "$vname" >/dev/null 2>&1 || true
+    if port_in_use "$mport"; then
+        log_error "Port $mport (metrics of $cname) is already in use by another program."
+        return 1
+    fi
 
     if ! docker run -d \
         --name "$cname" \
         --restart unless-stopped \
         --log-opt max-size=10m \
         --log-opt max-file=3 \
-        --cpus "$(awk -v req="${sf_cpus}" -v cores="$(nproc 2>/dev/null || echo 1)" 'BEGIN{c=req+0; if(c>cores+0) c=cores+0; printf "%.2f",c}')" \
+        --label "torware.config=$(container_config_id snowflake "$idx")" \
+        --cpus "$(clamp_cpus "$sf_cpus")" \
         --memory "${sf_memory}" \
         --memory-swap "${sf_memory}" \
         --network host \
-        --health-cmd "wget -q -O /dev/null http://127.0.0.1:${mport}/ || exit 1" \
-        --health-interval=300s \
-        --health-timeout=10s \
-        --health-retries=5 \
-        --health-start-period=3600s \
         -v "${vname}:/var/lib/snowflake" \
         "$SNOWFLAKE_IMAGE" \
-        -metrics -metrics-address "127.0.0.1" -metrics-port "${mport}"; then
+        -metrics -metrics-address "127.0.0.1" -metrics-port "${mport}" >/dev/null; then
         log_error "Failed to start Snowflake proxy ($cname)"
         return 1
     fi
@@ -2776,135 +3105,69 @@ run_snowflake_container() {
 }
 
 run_all_snowflake_containers() {
-    if [ "$SNOWFLAKE_ENABLED" != "true" ]; then
-        return 0
-    fi
+    local i rc=0
+    [ "$SNOWFLAKE_ENABLED" = "true" ] || return 0
     # Pull image once
-    if ! docker pull "$SNOWFLAKE_IMAGE"; then
-        log_error "Failed to pull Snowflake image."
-        return 1
-    fi
+    refresh_image "$SNOWFLAKE_IMAGE" || return 1
     for i in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
-        run_snowflake_container $i
+        run_snowflake_container $i || rc=1
     done
+    return $rc
 }
 
 stop_snowflake_container() {
+    local i rc=0
+    [ "$SNOWFLAKE_ENABLED" = "true" ] || return 0
     for i in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
-        local cname=$(get_snowflake_name $i)
-        if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
-            docker stop --timeout 10 "$cname" 2>/dev/null || true
-            log_success "$cname stopped"
-        fi
+        stop_container "$(get_snowflake_name $i)" || rc=1
     done
+    return $rc
 }
 
 start_snowflake_container() {
-    if [ "$SNOWFLAKE_ENABLED" != "true" ]; then
-        return 0
-    fi
+    local i rc=0
+    [ "$SNOWFLAKE_ENABLED" = "true" ] || return 0
     for i in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
-        local cname=$(get_snowflake_name $i)
-        if docker ps -a --format '{{.Names}}' | grep -q "^${cname}$"; then
-            if docker start "$cname" 2>/dev/null; then
-                log_success "$cname started"
-            else
-                log_warn "Failed to start $cname, recreating..."
-                run_snowflake_container $i
-            fi
-        else
-            run_snowflake_container $i
-        fi
+        start_existing_container "$(get_snowflake_name $i)" snowflake $i || run_snowflake_container $i || rc=1
     done
+    return $rc
 }
 
 restart_snowflake_container() {
-    if [ "$SNOWFLAKE_ENABLED" != "true" ]; then
-        return 0
-    fi
+    run_all_snowflake_containers
+}
+
+# Number of snowflake instances that are running
+count_snowflake_running() {
+    local i n=0
     for i in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
-        local cname=$(get_snowflake_name $i)
-        docker rm -f "$cname" 2>/dev/null || true
-        run_snowflake_container $i
+        container_running "$(get_snowflake_name $i)" && n=$((n + 1))
     done
+    echo "$n"
 }
 
 is_snowflake_running() {
     # Returns true if at least one snowflake instance is running
-    for i in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
-        local cname=$(get_snowflake_name $i)
-        if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
-            return 0
-        fi
-    done
-    return 1
+    [ "$(count_snowflake_running)" -gt 0 ]
 }
 
 get_snowflake_stats() {
     # Aggregate stats across all snowflake instances
-    local total_connections=0 total_inbound=0 total_outbound=0
-
+    local i
     for i in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
-        local cname=$(get_snowflake_name $i)
-        local mport=$(get_snowflake_metrics_port $i)
-
-        # Get connections from Prometheus metrics
-        local metrics=""
-        metrics=$(curl -s --max-time 3 "http://127.0.0.1:${mport}/internal/metrics" 2>/dev/null)
-        if [ -n "$metrics" ]; then
-            local conns=$(echo "$metrics" | awk '
-                /^tor_snowflake_proxy_connections_total[{ ]/ { sum += $NF }
-                END { printf "%.0f", sum }
-            ' 2>/dev/null)
-            total_connections=$((total_connections + ${conns:-0}))
-        fi
-
-        # Get cumulative traffic from docker logs
-        local log_data
-        log_data=$(docker logs "$cname" 2>&1 | grep "Traffic Relayed" 2>/dev/null)
-        if [ -n "$log_data" ]; then
-            local ib=$(echo "$log_data" | awk -F'[↓↑]' '{
-                split($2, a, " "); gsub(/[^0-9.]/, "", a[1]); sum += a[1]
-            } END { printf "%.0f", sum * 1024 }' 2>/dev/null)
-            local ob=$(echo "$log_data" | awk -F'[↓↑]' '{
-                split($3, a, " "); gsub(/[^0-9.]/, "", a[1]); sum += a[1]
-            } END { printf "%.0f", sum * 1024 }' 2>/dev/null)
-            total_inbound=$((total_inbound + ${ib:-0}))
-            total_outbound=$((total_outbound + ${ob:-0}))
-        fi
-    done
-
-    echo "${total_connections} ${total_inbound} ${total_outbound}"
+        get_snowflake_instance_stats $i
+    done | awk '{c+=$1; r+=$2; w+=$3} END {printf "%.0f %.0f %.0f\n", c, r, w}'
 }
 
 get_snowflake_instance_stats() {
-    # Get stats for a single instance
-    local idx=${1:-1}
-    local cname=$(get_snowflake_name $idx)
-    local mport=$(get_snowflake_metrics_port $idx)
-
-    local connections=0 inbound=0 outbound=0
-    local metrics=""
-    metrics=$(curl -s --max-time 3 "http://127.0.0.1:${mport}/internal/metrics" 2>/dev/null)
-    if [ -n "$metrics" ]; then
-        connections=$(echo "$metrics" | awk '
-            /^tor_snowflake_proxy_connections_total[{ ]/ { sum += $NF }
-            END { printf "%.0f", sum }
-        ' 2>/dev/null)
-    fi
-
-    local log_data
-    log_data=$(docker logs "$cname" 2>&1 | grep "Traffic Relayed" 2>/dev/null)
-    if [ -n "$log_data" ]; then
-        inbound=$(echo "$log_data" | awk -F'[↓↑]' '{
-            split($2, a, " "); gsub(/[^0-9.]/, "", a[1]); sum += a[1]
-        } END { printf "%.0f", sum * 1024 }' 2>/dev/null)
-        outbound=$(echo "$log_data" | awk -F'[↓↑]' '{
-            split($3, a, " "); gsub(/[^0-9.]/, "", a[1]); sum += a[1]
-        } END { printf "%.0f", sum * 1024 }' 2>/dev/null)
-    fi
-
-    echo "${connections:-0} ${inbound:-0} ${outbound:-0}"
+    # "connections bytes_in bytes_out" of one instance since it started. The proxy
+    # counts traffic in KB and updates it once an hour. Returns 1 if it does not answer.
+    local mport=$(get_snowflake_metrics_port ${1:-1})
+    curl -s --max-time 3 "http://127.0.0.1:${mport}/internal/metrics" 2>/dev/null | awk '
+        /^tor_snowflake_proxy_connections_total[{ ]/ { c += $NF }
+        /^tor_snowflake_proxy_traffic_inbound_bytes_total[{ ]/ { r += $NF }
+        /^tor_snowflake_proxy_traffic_outbound_bytes_total[{ ]/ { w += $NF }
+        END { printf "%.0f %.0f %.0f\n", c, r * 1000, w * 1000; exit (NR == 0) }'
 }
 
 get_snowflake_country_stats() {
@@ -2953,7 +3216,7 @@ build_unbounded_image() {
     log_info "Building unbounded widget (pinned to production-compatible commit)..."
 
     local build_dir
-    build_dir=$(mktemp -d)
+    build_dir=$(mktemp -d) || return 1
     cat > "${build_dir}/Dockerfile" <<'DOCKERFILE'
 FROM golang:1.24-alpine AS builder
 RUN apk add --no-cache git
@@ -2992,17 +3255,18 @@ run_unbounded_container() {
     build_unbounded_image || return 1
 
     # Remove existing
-    docker rm -f "$cname" 2>/dev/null || true
+    docker rm -f "$cname" >/dev/null 2>&1 || true
 
     # Ensure volume exists
-    docker volume create "$vname" 2>/dev/null || true
+    docker volume create "$vname" >/dev/null 2>&1 || true
 
     if ! docker run -d \
         --name "$cname" \
         --restart unless-stopped \
         --log-opt max-size=10m \
         --log-opt max-file=3 \
-        --cpus "$(awk -v req="${ub_cpus}" -v cores="$(nproc 2>/dev/null || echo 1)" 'BEGIN{c=req+0; if(c>cores+0) c=cores+0; printf "%.2f",c}')" \
+        --label "torware.config=$(container_config_id unbounded)" \
+        --cpus "$(clamp_cpus "$ub_cpus")" \
         --memory "${ub_memory}" \
         --memory-swap "${ub_memory}" \
         --health-cmd "pgrep widget || exit 1" \
@@ -3014,7 +3278,7 @@ run_unbounded_container() {
         -e "EGRESS=${UNBOUNDED_EGRESS:-wss://unbounded.iantem.io}" \
         -e "TAG=${ub_tag}" \
         -v "${vname}:/var/lib/unbounded" \
-        "$UNBOUNDED_IMAGE"; then
+        "$UNBOUNDED_IMAGE" >/dev/null; then
         log_error "Failed to start Unbounded proxy ($cname)"
         return 1
     fi
@@ -3022,36 +3286,16 @@ run_unbounded_container() {
 }
 
 stop_unbounded_container() {
-    local cname="$UNBOUNDED_CONTAINER"
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
-        docker stop --timeout 10 "$cname" 2>/dev/null || true
-        log_success "$cname stopped"
-    fi
+    [ "$UNBOUNDED_ENABLED" = "true" ] || return 0
+    stop_container "$UNBOUNDED_CONTAINER"
 }
 
 start_unbounded_container() {
-    if [ "$UNBOUNDED_ENABLED" != "true" ]; then
-        return 0
-    fi
-    local cname="$UNBOUNDED_CONTAINER"
-    if docker ps -a --format '{{.Names}}' | grep -q "^${cname}$"; then
-        if docker start "$cname" 2>/dev/null; then
-            log_success "$cname started"
-        else
-            log_warn "Failed to start $cname, recreating..."
-            run_unbounded_container
-        fi
-    else
-        run_unbounded_container
-    fi
+    [ "$UNBOUNDED_ENABLED" = "true" ] || return 0
+    start_existing_container "$UNBOUNDED_CONTAINER" unbounded || run_unbounded_container
 }
 
 restart_unbounded_container() {
-    if [ "$UNBOUNDED_ENABLED" != "true" ]; then
-        return 0
-    fi
-    local cname="$UNBOUNDED_CONTAINER"
-    docker rm -f "$cname" 2>/dev/null || true
     run_unbounded_container
 }
 
@@ -3059,7 +3303,7 @@ get_unbounded_stats() {
     # Returns: "live_connections all_time_connections"
     local cname="$UNBOUNDED_CONTAINER"
 
-    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
+    if ! is_unbounded_running; then
         echo "0 0"
         return
     fi
@@ -3070,8 +3314,8 @@ get_unbounded_stats() {
     local log_data
     log_data=$(docker logs "$cname" 2>&1)
     if [ -n "$log_data" ]; then
-        local opened=$(echo "$log_data" | grep -c "datachannel has opened" 2>/dev/null || echo 0)
-        local closed=$(echo "$log_data" | grep -c "datachannel has closed" 2>/dev/null || echo 0)
+        local opened=$(echo "$log_data" | grep -c "datachannel has opened" || true)
+        local closed=$(echo "$log_data" | grep -c "datachannel has closed" || true)
         total=${opened:-0}
         live=$(( ${opened:-0} - ${closed:-0} ))
         [ "$live" -lt 0 ] && live=0
@@ -3081,18 +3325,633 @@ get_unbounded_stats() {
 }
 
 #═══════════════════════════════════════════════════════════════════════
+# WebTunnel Bridge: a Tor bridge behind an HTTPS website
+#═══════════════════════════════════════════════════════════════════════
+
+# The Tor Project builds its image for these CPUs only
+webtunnel_supported() {
+    case "$(uname -m)" in x86_64|amd64) return 0 ;; *) return 1 ;; esac
+}
+
+# The bridge, and the web server in front of it if that is ours
+is_webtunnel_running() {
+    container_running "$WEBTUNNEL_CONTAINER" && { [ "$WEBTUNNEL_WEB" = "own" ] || container_running "$WEBTUNNEL_WEB_CONTAINER"; }
+}
+
+# Bridge line for users, or nothing if there is no identity yet. The IP address is
+# only a placeholder: the client connects to the URL.
+get_webtunnel_line() {
+    local fp hex
+    fp=$(get_tor_fingerprint webtunnel) && [ -n "$WEBTUNNEL_DOMAIN" ] && [ -n "$WEBTUNNEL_PATH" ] || return 1
+    hex=$(echo "$fp" | tr 'A-F' 'a-f')
+    echo "webtunnel [2001:db8:${hex:0:4}:${hex:4:4}:${hex:8:4}:${hex:12:4}:${hex:16:4}:${hex:20:4}]:443 $fp url=https://${WEBTUNNEL_DOMAIN}/${WEBTUNNEL_PATH}"
+}
+
+# Settings of the web server. Everything but the secret path is an ordinary
+# website: the files in webtunnel/site, or "404" while there are none.
+# Visitors are not logged.
+webtunnel_caddyfile() {
+    cat << EOF
+# Generated by Torware. Changes are overwritten.
+{
+	admin off
+	log default {
+		exclude http.log http.handlers
+	}
+	servers {
+		protocols h1 h2
+	}
+}
+${WEBTUNNEL_DOMAIN} {
+	header -Server
+	handle /${WEBTUNNEL_PATH} {
+		reverse_proxy ${WEBTUNNEL_CONTAINER}:15000
+	}
+	handle {
+		root * /srv
+		file_server
+	}
+}
+EOF
+}
+
+# For people who already have a web server on port 443
+show_webtunnel_nginx() {
+    echo ""
+    echo -e "  ${BOLD}Add this to the HTTPS server block of ${WEBTUNNEL_DOMAIN} in nginx, then reload nginx:${NC}"
+    echo ""
+    cat << EOF
+    location = /${WEBTUNNEL_PATH} {
+        proxy_pass http://127.0.0.1:${WEBTUNNEL_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_read_timeout 1h;
+        access_log off;
+        error_log /dev/null crit;
+    }
+EOF
+    echo ""
+    echo -e "  ${DIM}Another web server works too: pass WebSocket requests for this path to 127.0.0.1:${WEBTUNNEL_PORT}.${NC}"
+}
+
+# Go through the web server to the bridge, like a client does. Prints what is wrong.
+check_webtunnel_web() {
+    # The URL over stdin: it has the secret path in it, and every user can see a command line
+    local code="" args=(-s -o /dev/null --http1.1 --max-time 4 -H "Connection: Upgrade" -H "Upgrade: websocket" -w '%{http_code}' -K -)
+    local url="url = \"https://${WEBTUNNEL_DOMAIN}/${WEBTUNNEL_PATH}\""
+    code=$(curl "${args[@]}" --resolve "${WEBTUNNEL_DOMAIN}:443:127.0.0.1" 2>/dev/null <<< "$url")
+    [ "$WEBTUNNEL_WEB" = "own" ] && [ "$code" != "101" ] && code=$(curl "${args[@]}" 2>/dev/null <<< "$url")
+    case "$code" in
+        101) return 0 ;;
+        000|"")
+            if ! is_webtunnel_running; then
+                echo "a container of WebTunnel is stopped. Start it with: torware start"
+            elif [ "$WEBTUNNEL_WEB" = "own" ]; then
+                echo "no HTTPS answer from ${WEBTUNNEL_DOMAIN}"
+            else
+                echo "no certificate yet: ${WEBTUNNEL_DOMAIN} must point to this server, with ports 80 and 443 open"
+            fi
+            ;;
+        502|503|504) echo "the web server cannot reach the bridge (it may still be starting)" ;;
+        *) echo "the web server does not pass the secret path on to the bridge (HTTP ${code})" ;;
+    esac
+    return 1
+}
+
+# Ask for the domain and the rest, and enable WebTunnel. Changes nothing when it returns 1.
+setup_webtunnel() {
+    local domain="" answer="" p user busy="" ip="" web="caddy" publish="true" try port="$WEBTUNNEL_PORT" bw="" cap=""
+    if ! webtunnel_supported; then
+        log_error "The Tor Project has no WebTunnel image for this CPU ($(uname -m)), only for x86_64."
+        return 1
+    fi
+    if [ "$CONTAINER_COUNT" -gt 0 ] && ! confirm_mixed_types bridge ""; then
+        return 1
+    fi
+
+    echo ""
+    echo -e "  ${BOLD}Domain${NC}"
+    echo -e "  ${DIM}You need a domain (or subdomain) whose DNS A record is the IP of this server.${NC}"
+    echo -e "  ${DIM}A normal-looking name is best: avoid words like tor, proxy or vpn.${NC}"
+    for try in 1 2 3; do
+        read -p "  Domain${WEBTUNNEL_DOMAIN:+ [$WEBTUNNEL_DOMAIN]}: " domain < /dev/tty || return 1
+        domain="${domain:-$WEBTUNNEL_DOMAIN}"
+        [ -n "$domain" ] || { log_info "No domain: WebTunnel is not enabled."; return 1; }
+        # Accept a pasted URL
+        domain="${domain#http://}"; domain="${domain#https://}"; domain="${domain%%/*}"; domain="${domain,,}"
+        valid_domain "$domain" && ! is_ipv4 "$domain" && break
+        log_warn "This is not a domain name: $domain"
+        domain=""
+    done
+    [ -n "$domain" ] || return 1
+
+    ip=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1; exit}')
+    [ -n "$ip" ] || ip=$(getent hosts "$domain" 2>/dev/null | awk '{print $1; exit}')
+    if [ -z "$ip" ]; then
+        log_warn "$domain has no IP address in the DNS yet."
+    elif load_public_ip && [ "$ip" != "$_PUBLIC_IP" ]; then
+        log_warn "$domain points to $ip, but this server has the public IP $_PUBLIC_IP."
+        echo -e "  ${DIM}That is fine only if a CDN stands in front of this server.${NC}"
+    fi
+    if [ -z "$ip" ] || { [ -n "$_PUBLIC_IP" ] && [ "$ip" != "$_PUBLIC_IP" ]; }; then
+        read -p "  Go on? The bridge does not work until this is right. [y/N] " answer < /dev/tty || return 1
+        [[ "$answer" =~ ^[Yy]$ ]] || return 1
+    fi
+
+    # Our web server needs the ports 80 and 443
+    for p in 80 443; do
+        if user=$(WEBTUNNEL_ENABLED=false torware_port_user "$p"); then
+            log_error "Port $p is used by $user of Torware. Give that another port first."
+            return 1
+        elif [ "$MTPROXY_ENABLED" = "true" ] && [ "$MTPROXY_PORT" = "$p" ]; then
+            log_error "Port $p is used by MTProxy. Give that another port first."
+            return 1
+        elif port_in_use "$p" && ! container_running "$WEBTUNNEL_WEB_CONTAINER"; then
+            # During a reinstall the old MTProxy still runs. It goes away before WebTunnel starts.
+            container_running "$MTPROXY_CONTAINER" && grep -q "^bind-to = \".*:$p\"" "$INSTALL_DIR/mtproxy/config.toml" 2>/dev/null && continue
+            busy="$p"
+        fi
+    done
+    if [ -n "$busy" ]; then
+        echo ""
+        log_warn "Port $busy is used by another program, so Torware cannot start its own web server."
+        echo -e "  If that is your web server, the bridge can run behind it: you add a"
+        echo -e "  few lines to its settings, which Torware shows you."
+        read -p "  Use your own web server? [y/N] " answer < /dev/tty || return 1
+        [[ "$answer" =~ ^[Yy]$ ]] || return 1
+        web="own"
+        if [ "$WEBTUNNEL_WEB" != "own" ] || ! container_running "$WEBTUNNEL_CONTAINER"; then
+            while port_in_use "$port" && [ "$port" -lt 15100 ]; do port=$((port + 1)); done
+        fi
+    fi
+
+    echo ""
+    echo -e "  ${BOLD}Who gets the bridge?${NC}"
+    echo -e "  ${DIM}Tor can give it to people who ask for a bridge. Or keep it for yourself,${NC}"
+    echo -e "  ${DIM}and send the bridge line only to people you know.${NC}"
+    read -p "  Let Tor give it to people who ask? [Y/n] " answer < /dev/tty || true
+    [[ "$answer" =~ ^[Nn]$ ]] && publish="false"
+
+    # With relays, their limits count for this bridge too
+    if [ "$CONTAINER_COUNT" -eq 0 ]; then
+        echo ""
+        echo -e "  ${BOLD}Limits${NC}"
+        # The defaults: what is set, or no limits for a new bridge
+        [ "$WEBTUNNEL_ENABLED" = "true" ] || { BANDWIDTH="-1"; DATA_CAP_GB=0; }
+        read -p "  Bandwidth in Mbps, or -1 for no limit [${BANDWIDTH}]: " bw < /dev/tty || true
+        bw="${bw:-$BANDWIDTH}"
+        [[ "$bw" =~ ^[0-9]{1,5}$ ]] && [[ "$bw" =~ [1-9] ]] && BANDWIDTH="$((10#$bw))" || BANDWIDTH="-1"
+        read -p "  Data per month in GB, or 0 for no limit [${DATA_CAP_GB}]: " cap < /dev/tty || true
+        cap="${cap:-$DATA_CAP_GB}"
+        [[ "$cap" =~ ^[0-9]{1,7}$ ]] && DATA_CAP_GB="$((10#$cap))" || DATA_CAP_GB=0
+    fi
+
+    WEBTUNNEL_PORT="$port"
+    WEBTUNNEL_DOMAIN="$domain"
+    WEBTUNNEL_WEB="$web"
+    WEBTUNNEL_PUBLISH="$publish"
+    [ -n "$WEBTUNNEL_PATH" ] || WEBTUNNEL_PATH=$(random_path)
+    WEBTUNNEL_ENABLED="true"
+    echo -e "  WebTunnel: ${GREEN}Enabled${NC} (Domain: ${WEBTUNNEL_DOMAIN}, $(webtunnel_limits))"
+}
+
+webtunnel_limits() {
+    local text="no bandwidth limit"
+    [ "$BANDWIDTH" = "-1" ] || text="${BANDWIDTH} Mbps"
+    [ "${DATA_CAP_GB:-0}" -eq 0 ] || text+=", ${DATA_CAP_GB} GB per month"
+    echo "$text"
+}
+
+random_path() {
+    LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 24
+}
+
+run_webtunnel_container() {
+    [ "$WEBTUNNEL_ENABLED" = "true" ] || return 0
+    local cname="$WEBTUNNEL_CONTAINER" web="$WEBTUNNEL_WEB_CONTAINER" vname dir="$INSTALL_DIR/webtunnel" p bw_bytes
+    local port_args=() env_args=()
+    vname=$(get_volume_name webtunnel)
+
+    if ! webtunnel_supported; then
+        log_error "The Tor Project has no WebTunnel image for this CPU ($(uname -m)), only for x86_64."
+        return 1
+    fi
+    if [ -z "$WEBTUNNEL_DOMAIN" ]; then
+        log_error "WebTunnel has no domain. Set it up again: torware webtunnel"
+        return 1
+    fi
+    if [ -z "$WEBTUNNEL_PATH" ]; then
+        WEBTUNNEL_PATH=$(random_path)
+        save_settings || return 1
+    fi
+
+    log_info "Starting WebTunnel bridge ($cname)..."
+    ensure_image "$WEBTUNNEL_IMAGE" || return 1
+    if [ "$WEBTUNNEL_WEB" = "caddy" ]; then
+        ensure_image "$WEBTUNNEL_WEB_IMAGE" || return 1
+    fi
+
+    stop_container "$cname" 35 >/dev/null
+    docker rm -f "$cname" "$web" >/dev/null 2>&1 || true
+    clear_relay_cache webtunnel
+    if [ "$WEBTUNNEL_WEB" = "own" ]; then
+        port_args=(-p "127.0.0.1:${WEBTUNNEL_PORT}:15000")
+    fi
+    for p in $([ "$WEBTUNNEL_WEB" = "own" ] && echo "$WEBTUNNEL_PORT" || echo 80 443); do
+        if port_in_use "$p"; then
+            log_error "WebTunnel needs port $p, but another program uses it.$([ "$WEBTUNNEL_WEB" = "own" ] && echo " Change WEBTUNNEL_PORT in $INSTALL_DIR/settings.conf.")"
+            return 1
+        fi
+    done
+
+    docker network inspect torware-web >/dev/null 2>&1 || docker network create torware-web >/dev/null || return 1
+    # Tor refuses a data directory it does not own. The URL is kept for the backup.
+    # "-e NAME" without a value takes it from here, so the secret path is on no command line.
+    local -x WEBTUNNEL_URL="https://${WEBTUNNEL_DOMAIN}/${WEBTUNNEL_PATH}"
+    if ! docker run --rm -v "${vname}:/var/lib/tor" -e WEBTUNNEL_URL --entrypoint bash "$WEBTUNNEL_IMAGE" -c '
+        echo "$WEBTUNNEL_URL" > /var/lib/tor/webtunnel-url && chown -R debian-tor:debian-tor /var/lib/tor' >/dev/null; then
+        log_error "Could not prepare volume $vname"
+        return 1
+    fi
+
+    bw_bytes=$(get_container_bw_bytes webtunnel)
+    if [ -n "$bw_bytes" ]; then
+        env_args+=(-e "WEBTUNNELV_BandwidthRate=${bw_bytes}" -e "WEBTUNNELV_BandwidthBurst=$((bw_bytes * 2))")
+    fi
+    if [ "${DATA_CAP_GB:-0}" -gt 0 ] 2>/dev/null; then
+        env_args+=(-e "WEBTUNNELV_AccountingMax=${DATA_CAP_GB} GB" -e "WEBTUNNELV_AccountingRule=sum" -e "WEBTUNNELV_AccountingStart=month 1 00:00")
+    fi
+    load_public_ip && env_args+=(-e "WEBTUNNELV_Address=${_PUBLIC_IP}")
+    [ "$WEBTUNNEL_PUBLISH" = "true" ] || env_args+=(-e "WEBTUNNELV_PublishServerDescriptor=0")
+
+    if ! docker run -d \
+        --name "$cname" \
+        --restart unless-stopped \
+        --log-opt max-size=15m \
+        --log-opt max-file=3 \
+        --label "torware.config=$(container_config_id webtunnel)" \
+        --cpus "$(clamp_cpus "$WEBTUNNEL_CPUS")" \
+        --memory "$WEBTUNNEL_MEMORY" \
+        --stop-timeout 35 \
+        --network torware-web \
+        "${port_args[@]}" \
+        -v "${vname}:/var/lib/tor" \
+        --health-cmd "bash -c '</dev/tcp/127.0.0.1/9051'" \
+        --health-interval=60s \
+        --health-timeout=10s \
+        --health-retries=3 \
+        --health-start-period=120s \
+        -e "OR_PORT=127.0.0.1:auto" \
+        -e "PT_PORT=15000" \
+        -e "EMAIL=${CONTACT_INFO:-nobody@example.com}" \
+        -e "NICKNAME=$(get_container_nickname webtunnel)" \
+        -e WEBTUNNEL_URL \
+        -e "WEBTUNNEL_ENABLE_ADDITIONAL_VARIABLES=1" \
+        -e "WEBTUNNELV_User=debian-tor" \
+        -e "WEBTUNNELV_ControlPort=127.0.0.1:9051" \
+        -e "WEBTUNNELV_CookieAuthentication=1" \
+        "${env_args[@]}" \
+        "$WEBTUNNEL_IMAGE" >/dev/null; then
+        log_error "Failed to start the WebTunnel bridge ($cname)"
+        return 1
+    fi
+
+    if [ "$WEBTUNNEL_WEB" = "caddy" ]; then
+        # The Caddyfile has the secret path in it
+        mkdir -p "$dir/site"
+        [ ! -d "$dir/Caddyfile" ] || rmdir "$dir/Caddyfile" 2>/dev/null
+        ( umask 077; webtunnel_caddyfile > "$dir/Caddyfile" ) || { log_error "Cannot write $dir/Caddyfile"; return 1; }
+        if ! docker run -d \
+            --name "$web" \
+            --restart unless-stopped \
+            --log-opt max-size=10m \
+            --log-opt max-file=3 \
+            --label "torware.config=$(container_config_id web)" \
+            --cpus "$(clamp_cpus "$WEBTUNNEL_CPUS")" \
+            --memory 256m \
+            --network torware-web \
+            -p 80:80 -p 443:443 \
+            -v torware-web:/data \
+            -v "$dir/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -v "$dir/site:/srv:ro" \
+            "$WEBTUNNEL_WEB_IMAGE" >/dev/null; then
+            log_error "Failed to start the web server of the WebTunnel bridge ($web)"
+            return 1
+        fi
+    fi
+    log_success "WebTunnel bridge started: https://${WEBTUNNEL_DOMAIN}"
+}
+
+stop_webtunnel_container() {
+    [ "$WEBTUNNEL_ENABLED" = "true" ] || return 0
+    local rc=0
+    stop_container "$WEBTUNNEL_WEB_CONTAINER" || rc=1
+    stop_container "$WEBTUNNEL_CONTAINER" 35 || rc=1
+    return $rc
+}
+
+start_webtunnel_container() {
+    [ "$WEBTUNNEL_ENABLED" = "true" ] || return 0
+    start_existing_container "$WEBTUNNEL_CONTAINER" webtunnel \
+        && { [ "$WEBTUNNEL_WEB" = "own" ] || start_existing_container "$WEBTUNNEL_WEB_CONTAINER" web; } \
+        || run_webtunnel_container
+}
+
+# The keys and the certificate stay in their volumes
+remove_webtunnel_containers() {
+    docker stop -t 35 "$WEBTUNNEL_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -f "$WEBTUNNEL_CONTAINER" "$WEBTUNNEL_WEB_CONTAINER" >/dev/null 2>&1 || true
+    docker network rm torware-web >/dev/null 2>&1 || true
+    clear_relay_cache webtunnel
+}
+
+show_webtunnel_menu() {
+    local choice="" problem state old
+    if [ "$WEBTUNNEL_ENABLED" != "true" ]; then
+        echo ""
+        echo -e "${CYAN}═══ WebTunnel Bridge ═══${NC}"
+        echo ""
+        echo -e "  A Tor bridge that looks like a normal HTTPS website. It often works"
+        echo -e "  in countries that block obfs4 bridges."
+        echo -e "  You need a domain name that points to this server, and the TCP"
+        echo -e "  ports 80 and 443. The certificate comes from Let's Encrypt by itself."
+        echo ""
+        read -p "  Enable the WebTunnel bridge? [y/N] " choice < /dev/tty || true
+        [[ "$choice" =~ ^[Yy]$ ]] || return 0
+        setup_webtunnel || return 1
+        save_settings && run_webtunnel_container || return 1
+        [ "$WEBTUNNEL_WEB" != "own" ] || show_webtunnel_nginx
+        echo ""
+        log_info "The first connection to Tor takes a minute. Then get the bridge line here or with: torware bridge-line"
+        return 0
+    fi
+
+    echo ""
+    echo -e "${CYAN}═══ WebTunnel Bridge ═══${NC}"
+    echo ""
+    show_webtunnel_status
+    echo ""
+    echo -e "    1. Show bridge line & QR code"
+    echo -e "    2. Restart WebTunnel"
+    echo -e "    3. Stop WebTunnel"
+    echo -e "    4. Disable WebTunnel"
+    echo -e "    5. Change the domain, limits, or who gets the bridge"
+    echo -e "    6. New secret path (the old bridge line stops working)"
+    [ "$WEBTUNNEL_WEB" != "own" ] || echo -e "    7. Show the settings for your web server"
+    echo -e "    0. Back"
+    read -p "  choice: " choice < /dev/tty || true
+    case "${choice:-0}" in
+        1) show_bridge_line webtunnel ;;
+        2) run_webtunnel_container ;;
+        3)
+            stop_webtunnel_container
+            log_warn "WebTunnel stopped but still enabled. It will restart on next 'torware start'. Use option 4 to disable permanently."
+            ;;
+        4)
+            remove_webtunnel_containers
+            WEBTUNNEL_ENABLED="false"
+            save_settings && log_success "WebTunnel disabled. Its identity is kept, so you can enable it again."
+            ;;
+        5)
+            old="$WEBTUNNEL_DOMAIN"
+            setup_webtunnel || { log_info "Nothing was changed."; return 1; }
+            save_settings && run_webtunnel_container || return 1
+            [ "$WEBTUNNEL_WEB" != "own" ] || show_webtunnel_nginx
+            [ "$old" = "$WEBTUNNEL_DOMAIN" ] || log_warn "The domain changed: share the new bridge line with your users."
+            ;;
+        6)
+            read -p "  Everybody who has the old bridge line needs the new one. Go on? [y/N] " choice < /dev/tty || true
+            [[ "$choice" =~ ^[Yy]$ ]] || return 0
+            WEBTUNNEL_PATH=$(random_path)
+            save_settings && run_webtunnel_container || return 1
+            [ "$WEBTUNNEL_WEB" != "own" ] || show_webtunnel_nginx
+            ;;
+        7) [ "$WEBTUNNEL_WEB" != "own" ] || show_webtunnel_nginx ;;
+    esac
+}
+
+# Used by the status command and the WebTunnel menu
+show_webtunnel_status() {
+    local run rb wb circ conn up problem fp
+    read -r run rb wb circ conn up <<< "$(get_relay_sample webtunnel)"
+    if [ "$run" != "1" ]; then
+        echo -e "    Status: ${RED}STOPPED${NC}"
+        echo -e "    Domain: ${WEBTUNNEL_DOMAIN}"
+        return
+    fi
+    echo -e "    Status: ${GREEN}RUNNING${NC} (up $(format_duration "$up"))"
+    if problem=$(check_webtunnel_web); then
+        echo -e "    Website: https://${WEBTUNNEL_DOMAIN} ${GREEN}works${NC}"
+    else
+        echo -e "    Website: https://${WEBTUNNEL_DOMAIN} ${RED}does not work${NC}"
+        echo -e "      ${YELLOW}${problem}${NC}"
+    fi
+    [ "$WEBTUNNEL_PUBLISH" = "true" ] && echo -e "    Who gets it: people who ask Tor for a bridge" || echo -e "    Who gets it: only people you send the bridge line to"
+    echo -e "    Limits: $(webtunnel_limits)"
+    echo -e "    Traffic: ↓ $(format_bytes $rb)  ↑ $(format_bytes $wb)"
+    echo -e "    Circuits: ${circ} | Connections: ${conn}"
+    fp=$(get_tor_fingerprint webtunnel) && echo -e "    Fingerprint: ${DIM}${fp}${NC}"
+}
+
+#═══════════════════════════════════════════════════════════════════════
+# Reachability Test: can people connect from outside?
+#═══════════════════════════════════════════════════════════════════════
+
+# Reads "host port" lines and tries each of them three times through the temporary
+# Tor client, so from three places in the world. Prints one SOCKS reply code per
+# line: 0 is a connection, 5 is refused, "x" is no answer.
+probe_through_tor() {
+    docker exec -i torware-reach bash -c '
+        probe() {
+            local code p
+            exec 3<>/dev/tcp/127.0.0.1/9050 || return
+            # Every user name gets a circuit of its own
+            printf "\005\001\002" >&3; dd bs=1 count=2 <&3 >/dev/null 2>&1
+            p=$(printf "%05d" "$3"); printf "\001\005%s\001x" "$p" >&3; dd bs=1 count=2 <&3 >/dev/null 2>&1
+            p=$(printf "\\\\x%02x\\\\x%02x" $(($2 / 256)) $(($2 % 256)))
+            printf "\005\001\000\003\\x$(printf %02x ${#1})%s$p" "$1" >&3
+            code=$(timeout 55 dd bs=1 count=2 <&3 2>/dev/null | od -An -tu1 | { read -r _ c; echo "$c"; })
+            echo "${code:-x}" > "/tmp/probe.$4.$3"
+        }
+        n=0 try=0
+        while read -r host port; do
+            n=$((n + 1))
+            for _ in 1 2 3; do
+                try=$((try + 1))
+                probe "$host" "$port" "$RANDOM" "$n.$try" &
+            done
+        done
+        wait
+        for i in $(seq 1 $n); do
+            codes=" $(cat /tmp/probe.$i.* 2>/dev/null | tr "\n" " ")"
+            case "$codes" in *" 0 "*) echo 0 ;; *" 5 "*) echo 5 ;; *) set -- $codes; echo "${1:-x}" ;; esac
+        done
+        rm -f /tmp/probe.*' 2>/dev/null
+}
+
+# Is this relay in the public list as running? Then Tor has tested its port.
+relay_is_listed() {
+    controlport_query "$(get_container_controlport "$1")" "GETINFO ns/id/$(get_tor_fingerprint "$1")" 2>/dev/null | grep -q '^s .*Running'
+}
+
+# Exit code: 0 all reachable, 1 something is not, 2 could not test
+check_reachable() {
+    load_settings || return 1
+    local i rtype n=0 rc=0 codes=() code reason try
+    local labels=() targets=() notes=()
+    # Look a target up only if its container runs. "listed" needs no test from here.
+    _add_target() {
+        labels+=("$1"); targets+=("$2 $3"); notes+=("$4")
+    }
+    if ! load_public_ip; then
+        log_error "Could not find out the public IP of this server."
+        return 2
+    fi
+    for i in $(seq 1 "${CONTAINER_COUNT:-1}"); do
+        rtype=$(get_container_relay_type $i)
+        if ! container_running "$(get_container_name $i)"; then
+            _add_target "Relay $i ($rtype)" - 0 stopped
+        elif [ "$rtype" != "bridge" ] && relay_is_listed $i; then
+            _add_target "Relay $i ORPort $(get_container_orport $i)" - 0 listed
+        else
+            _add_target "Relay $i ORPort $(get_container_orport $i)" "$_PUBLIC_IP" "$(get_container_orport $i)"
+            [ "$rtype" != "bridge" ] || _add_target "Relay $i obfs4 port $(get_container_ptport $i)" "$_PUBLIC_IP" "$(get_container_ptport $i)"
+        fi
+    done
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+        if is_webtunnel_running; then
+            _add_target "WebTunnel ${WEBTUNNEL_DOMAIN}:443" "$WEBTUNNEL_DOMAIN" 443
+        else
+            _add_target "WebTunnel" - 0 stopped
+        fi
+    fi
+    if [ "$MTPROXY_ENABLED" = "true" ]; then
+        if is_mtproxy_running; then
+            _add_target "MTProxy port ${MTPROXY_PORT}" "$_PUBLIC_IP" "$MTPROXY_PORT"
+        else
+            _add_target "MTProxy" - 0 stopped
+        fi
+    fi
+    if [ ${#labels[@]} -eq 0 ]; then
+        log_info "Nothing to test: Snowflake and Unbounded do not need open ports."
+        return 0
+    fi
+
+    if printf '%s\n' "${targets[@]}" | grep -qv '^- '; then
+        ensure_image "$BRIDGE_IMAGE" || return 2
+        log_info "This connects to your server through the Tor network, from other places in the world."
+        log_info "A few Tor exit relays see its address and ports, like those of any visitor."
+        local answer=""
+        if { : < /dev/tty; } 2>/dev/null; then
+            read -p "  Start the test? It takes up to two minutes. [Y/n] " answer < /dev/tty || true
+        fi
+        [[ ! "$answer" =~ ^[Nn]$ ]] || { log_info "Cancelled."; return 2; }
+        docker rm -f torware-reach >/dev/null 2>&1 || true
+        # It ends by itself, even if this script is interrupted
+        if ! docker run -d --rm --name torware-reach --memory 256m --entrypoint timeout "$BRIDGE_IMAGE" 300 \
+            tor -f /nonexistent --ignore-missing-torrc --defaults-torrc /nonexistent --SocksPort 127.0.0.1:9050 \
+            --SocksTimeout 45 --DataDirectory /tmp/tor --Log "notice stdout" >/dev/null; then
+            log_error "Could not start the test."
+            return 2
+        fi
+        for try in $(seq 1 60); do
+            docker logs torware-reach 2>&1 | grep -q 'Bootstrapped 100%' && break
+            sleep 1
+        done
+        # The last target is one that always works: it shows whether the test itself does
+        while read -r code; do codes+=("$code"); done < <(printf '%s\n' "${targets[@]}" "www.torproject.org 443" | grep -v '^- ' | probe_through_tor)
+        docker rm -f torware-reach >/dev/null 2>&1 || true
+        if [ ${#codes[@]} -eq 0 ] || { [ "${codes[${#codes[@]}-1]}" != "0" ] && [[ " ${codes[*]} " != *" 0 "* ]]; }; then
+            log_error "The test did not work: this server could not use the Tor network just now. Try again later."
+            return 2
+        fi
+    fi
+
+    echo ""
+    echo -e "  ${BOLD}Can people reach this server?${NC}"
+    for i in "${!labels[@]}"; do
+        reason=""
+        case "${notes[$i]}" in
+            listed) code=0; reason=" (Tor lists this relay as running)" ;;
+            stopped) code=stopped ;;
+            *) code="${codes[$n]:-x}"; n=$((n + 1)) ;;
+        esac
+        case "$code" in
+            0) echo -e "    ${GREEN}✓ YES${NC}  ${labels[$i]}${reason}"; continue ;;
+            stopped) echo -e "    ${RED}✗ NO${NC}   ${labels[$i]}: the container is stopped (torware start)" ;;
+            5) echo -e "    ${RED}✗ NO${NC}   ${labels[$i]}: connection refused" ;;
+            *) echo -e "    ${RED}✗ NO${NC}   ${labels[$i]}: no answer" ;;
+        esac
+        rc=1
+    done
+    if [ "$WEBTUNNEL_ENABLED" = "true" ] && is_webtunnel_running && ! reason=$(check_webtunnel_web); then
+        echo -e "    ${YELLOW}⚠ WebTunnel: ${reason}${NC}"
+        rc=1
+    fi
+    echo ""
+    if [ "$rc" -eq 0 ]; then
+        log_success "Everything can be reached from the internet."
+    else
+        echo -e "  ${BOLD}What to do:${NC} open the TCP ports marked NO"
+        echo -e "    • in the firewall of this server (ufw, firewalld),"
+        echo -e "    • in the control panel of your hosting provider, if it has a firewall,"
+        echo -e "    • in your router (port forwarding), if this server is at home."
+        echo -e "  ${DIM}If your internet provider shares one IP between customers (CGNAT), no port can${NC}"
+        echo -e "  ${DIM}be opened. Snowflake and Unbounded work without open ports.${NC}"
+    fi
+    echo ""
+    return $rc
+}
+
+#═══════════════════════════════════════════════════════════════════════
 # MTProxy (Telegram) Management
 #═══════════════════════════════════════════════════════════════════════
+
+set_mtproxy_port() {
+    local port="$1" user
+    if ! validate_port "$port"; then
+        log_warn "Invalid port: ${port} (use 1-65535)"
+        return 1
+    fi
+    if user=$(torware_port_user "$port"); then
+        log_warn "Port ${port} is already used by ${user}"
+        return 1
+    fi
+    [ "$port" = "$MTPROXY_PORT" ] || ! port_in_use "$port" || log_warn "Port ${port} is in use by another program. Stop it, or choose another port later."
+    MTPROXY_PORT="$port"
+}
+
+set_mtproxy_domain() {
+    # Accept a pasted URL
+    local d="${1#http://}"
+    d="${d#https://}"
+    d="${d%%/*}"
+    if ! valid_domain "$d"; then
+        log_warn "Invalid domain: ${1:-(empty)}"
+        return 1
+    fi
+    MTPROXY_DOMAIN="${d,,}"
+}
 
 generate_mtproxy_secret() {
     local domain="${1:-$MTPROXY_DOMAIN}"
     domain="${domain:-cloudflare.com}"
     # Generate secret using mtg container
-    docker run --rm "$MTPROXY_IMAGE" generate-secret --hex "$domain" 2>/dev/null
+    docker run --rm "$MTPROXY_IMAGE" generate-secret --hex "$domain" 2>/dev/null | tr -d '[:space:]'
+}
+
+# A FakeTLS secret is "ee" + 16 random bytes + the domain in hex
+mtproxy_secret_domain() {
+    [[ "$MTPROXY_SECRET" =~ ^ee[0-9a-fA-F]{32}(([0-9a-fA-F]{2})+)$ ]] || return 1
+    printf "$(printf '%s' "${BASH_REMATCH[1]}" | sed 's/../\\x&/g')"
 }
 
 get_mtproxy_link() {
     local server_ip="${1:-$(get_public_ip)}"
+    [ -n "$server_ip" ] || return 1
     local port="${MTPROXY_PORT:-8443}"
     local secret="$MTPROXY_SECRET"
 
@@ -3105,6 +3964,7 @@ get_mtproxy_link() {
 
 get_mtproxy_link_https() {
     local server_ip="${1:-$(get_public_ip)}"
+    [ -n "$server_ip" ] || return 1
     local port="${MTPROXY_PORT:-8443}"
     local secret="$MTPROXY_SECRET"
 
@@ -3119,7 +3979,7 @@ show_mtproxy_qr() {
     local link
     link=$(get_mtproxy_link_https "$1")
     if [ -z "$link" ]; then
-        log_error "MTProxy secret not configured"
+        log_error "No link: MTProxy has no secret yet, or the public IP of this server is unknown"
         return 1
     fi
 
@@ -3129,10 +3989,10 @@ show_mtproxy_qr() {
         echo ""
         echo -e "${BOLD}Scan this QR code in Telegram:${NC}"
         echo ""
-        qrencode -t ANSIUTF8 "$link"
+        printf '%s' "$link" | qrencode -t ANSIUTF8
     else
         # Fallback: try using Docker with qrencode image (pass link via env var for safety)
-        if docker run --rm -e "QR_LINK=$link" alpine:latest sh -c 'apk add --no-cache qrencode >/dev/null 2>&1 && qrencode -t ANSIUTF8 "$QR_LINK"' 2>/dev/null; then
+        if docker run --rm -e "QR_LINK=$link" alpine:latest sh -c 'apk add --no-cache libqrencode-tools >/dev/null 2>&1 && qrencode -t ANSIUTF8 "$QR_LINK"' 2>/dev/null; then
             :
         else
             # Final fallback: just show the link
@@ -3148,7 +4008,7 @@ show_mtproxy_qr() {
 }
 
 is_mtproxy_running() {
-    docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${MTPROXY_CONTAINER}$"
+    container_running "$MTPROXY_CONTAINER"
 }
 
 run_mtproxy_container() {
@@ -3166,12 +4026,23 @@ run_mtproxy_container() {
     local blocklist_countries="${MTPROXY_BLOCKLIST_COUNTRIES:-}"
 
     # Pull image if not present (needed for secret generation)
-    if ! docker image inspect "$MTPROXY_IMAGE" &>/dev/null; then
-        log_info "Pulling MTProxy image..."
-        if ! docker pull "$MTPROXY_IMAGE"; then
-            log_error "Failed to pull MTProxy image"
+    ensure_image "$MTPROXY_IMAGE" || return 1
+
+    # Check new ports before the working container is touched. Its own ports are in use, of course.
+    local p own_ports=""
+    container_running "$cname" && own_ports=$(sed -n 's/^bind-to = ".*:\([0-9]*\)"$/ \1 /p' "$INSTALL_DIR/mtproxy/config.toml" 2>/dev/null | tr -d '\n')
+    for p in "$port" "$metrics_port"; do
+        if [[ "$own_ports" != *" $p "* ]] && port_in_use "$p"; then
+            log_error "Port ${p} is already in use. Change MTProxy port in settings."
             return 1
         fi
+    done
+
+    # The domain is part of the secret, so a new domain needs a new secret
+    local secret_domain
+    if secret_domain=$(mtproxy_secret_domain) && [ "$secret_domain" != "$MTPROXY_DOMAIN" ]; then
+        log_warn "FakeTLS domain changed from ${secret_domain} to ${MTPROXY_DOMAIN}. Old proxy links stop working; share the new one."
+        secret=""
     fi
 
     # Generate secret if not set (requires image to be present)
@@ -3179,11 +4050,11 @@ run_mtproxy_container() {
         log_info "Generating MTProxy secret..."
         secret=$(generate_mtproxy_secret)
         if [ -z "$secret" ]; then
-            log_error "Failed to generate MTProxy secret"
+            log_error "Failed to generate MTProxy secret (domain: ${MTPROXY_DOMAIN})"
             return 1
         fi
         MTPROXY_SECRET="$secret"
-        save_settings
+        save_settings || return 1
     fi
 
     # Create config directory
@@ -3203,6 +4074,11 @@ run_mtproxy_container() {
     fi
 
     # Generate TOML config (uses actual ports since we use host networking)
+    # The secret is in it, so only root may read it
+    # (Docker makes a folder with this name if the file was missing)
+    [ ! -d "$config_dir/config.toml" ] || rmdir "$config_dir/config.toml" 2>/dev/null
+    rm -f "$config_dir/config.toml"
+    ( umask 077; : > "$config_dir/config.toml" )
     cat > "$config_dir/config.toml" << EOF
 # MTProxy configuration - generated by Torware
 secret = "$secret"
@@ -3234,67 +4110,56 @@ EOF
     fi
 
     # Remove existing container
-    docker rm -f "$cname" 2>/dev/null || true
+    docker rm -f "$cname" >/dev/null 2>&1 || true
 
-    # Check if port is available
-    if ss -tln 2>/dev/null | grep -q ":${port} " || netstat -tln 2>/dev/null | grep -q ":${port} "; then
-        log_error "Port ${port} is already in use. Change MTProxy port in settings."
-        return 1
-    fi
+    # Check if ports are available
+    for p in "$port" "$metrics_port"; do
+        if port_in_use "$p"; then
+            log_error "Port ${p} is already in use. Change MTProxy port in settings."
+            return 1
+        fi
+    done
 
     log_info "Starting MTProxy container..."
-    if docker run -d \
+    if ! docker run -d \
         --name "$cname" \
         --restart unless-stopped \
         --network host \
+        --label "torware.config=$(container_config_id mtproxy)" \
         --log-opt max-size=10m \
         --log-opt max-file=3 \
-        --cpus "$cpus" \
+        --cpus "$(clamp_cpus "$cpus")" \
         --memory "$memory" \
         --memory-swap "$memory" \
         -v "${config_dir}/config.toml:/config.toml:ro" \
-        "$MTPROXY_IMAGE" run /config.toml; then
-        log_success "MTProxy started on port $port (FakeTLS: ${MTPROXY_DOMAIN}, max connections: $concurrency)"
-        # Send Telegram notification with link and QR code (async, don't block startup)
-        telegram_notify_mtproxy_started &>/dev/null &
-        return 0
-    else
+        "$MTPROXY_IMAGE" run /config.toml >/dev/null; then
         log_error "Failed to start MTProxy"
         return 1
     fi
+    # A bad config makes it exit at once, and Docker would restart it for ever
+    sleep 2
+    if [ "$(docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$cname" 2>/dev/null)" != "running 0" ]; then
+        log_error "MTProxy does not stay up. Its last messages:"
+        docker logs --tail 5 "$cname" 2>&1
+        docker stop -t 5 "$cname" >/dev/null 2>&1
+        return 1
+    fi
+    log_success "MTProxy started on port $port (FakeTLS: ${MTPROXY_DOMAIN}, max connections: $concurrency)"
+    # Send Telegram notification with link and QR code (async, don't block startup)
+    telegram_notify_mtproxy_started &>/dev/null &
 }
 
 stop_mtproxy_container() {
-    local cname="$MTPROXY_CONTAINER"
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
-        docker stop --timeout 10 "$cname" 2>/dev/null || true
-        log_success "MTProxy stopped"
-    fi
+    [ "$MTPROXY_ENABLED" = "true" ] || return 0
+    stop_container "$MTPROXY_CONTAINER"
 }
 
 start_mtproxy_container() {
-    if [ "$MTPROXY_ENABLED" != "true" ]; then
-        return 0
-    fi
-    local cname="$MTPROXY_CONTAINER"
-    if docker ps -a --format '{{.Names}}' | grep -q "^${cname}$"; then
-        if docker start "$cname" 2>/dev/null; then
-            log_success "MTProxy started"
-        else
-            log_warn "Failed to start MTProxy, recreating..."
-            run_mtproxy_container
-        fi
-    else
-        run_mtproxy_container
-    fi
+    [ "$MTPROXY_ENABLED" = "true" ] || return 0
+    start_existing_container "$MTPROXY_CONTAINER" mtproxy || run_mtproxy_container
 }
 
 restart_mtproxy_container() {
-    if [ "$MTPROXY_ENABLED" != "true" ]; then
-        return 0
-    fi
-    local cname="$MTPROXY_CONTAINER"
-    docker rm -f "$cname" 2>/dev/null || true
     run_mtproxy_container
 }
 
@@ -3325,14 +4190,34 @@ get_mtproxy_stats() {
 
     # Fallback: return zeros (docker stats doesn't work with host networking)
     echo "0 0"
+    return 1
 }
 
 #═══════════════════════════════════════════════════════════════════════
 # Status Display
 #═══════════════════════════════════════════════════════════════════════
 
+# Seconds a container has been running (0 if unknown)
+get_container_uptime_secs() {
+    local started_at start_epoch
+    started_at=$(docker inspect --format '{{.State.StartedAt}}' "$1" 2>/dev/null)
+    [ -n "$started_at" ] || { echo 0; return; }
+    # The time is UTC: keep the Z, or it is read as local time. BusyBox and BSD
+    # need the short form.
+    start_epoch=$(date -u -d "$started_at" +%s 2>/dev/null \
+        || date -u -d "$(echo "${started_at%%.*}" | tr T ' ')" +%s 2>/dev/null \
+        || date -juf "%Y-%m-%dT%H:%M:%S" "${started_at%%.*}" +%s 2>/dev/null || echo 0)
+    [[ "$start_epoch" =~ ^[0-9]+$ ]] && [ "$start_epoch" -gt 0 ] || { echo 0; return; }
+    start_epoch=$(( $(date +%s) - start_epoch ))
+    [ "$start_epoch" -ge 0 ] && echo "$start_epoch" || echo 0
+}
+
+no_relay_text() {
+    [ "$WEBTUNNEL_ENABLED" = "true" ] && echo "WebTunnel bridge" || echo "Proxies only (no Tor relay)"
+}
+
 show_status() {
-    load_settings
+    load_settings || return 1
     local count=${CONTAINER_COUNT:-1}
 
     echo ""
@@ -3341,10 +4226,16 @@ show_status() {
     echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}"
     echo ""
 
-    echo -e "  ${BOLD}Default Type:${NC} ${GREEN}${RELAY_TYPE}${NC}"
-    echo -e "  ${BOLD}Nickname:${NC}    ${GREEN}${NICKNAME}${NC}"
+    if [ "$count" -eq 0 ]; then
+        echo -e "  ${BOLD}Mode:${NC}        ${GREEN}$(no_relay_text)${NC}"
+    else
+        echo -e "  ${BOLD}Default Type:${NC} ${GREEN}${RELAY_TYPE}${NC}"
+        echo -e "  ${BOLD}Nickname:${NC}    ${GREEN}${NICKNAME}${NC}"
+    fi
 
-    if [ "$BANDWIDTH" = "-1" ]; then
+    if [ "$count" -eq 0 ]; then
+        :
+    elif [ "$BANDWIDTH" = "-1" ]; then
         echo -e "  ${BOLD}Bandwidth:${NC}   ${GREEN}Unlimited${NC}"
     else
         echo -e "  ${BOLD}Bandwidth:${NC}   ${GREEN}${BANDWIDTH} Mbps${NC}"
@@ -3364,23 +4255,13 @@ show_status() {
 
         local status="STOPPED"
         local status_color="${RED}"
-        if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
+        if container_running "$cname"; then
             status="RUNNING"
             status_color="${GREEN}"
             running=$((running + 1))
 
-            # Get uptime
-            local started_at
-            started_at=$(docker inspect --format '{{.State.StartedAt}}' "$cname" 2>/dev/null)
-            local uptime_str=""
-            if [ -n "$started_at" ]; then
-                local start_epoch
-                start_epoch=$(date -d "${started_at}" +%s 2>/dev/null || date -jf "%Y-%m-%dT%H:%M:%S" "${started_at%%.*}" +%s 2>/dev/null || echo "0")
-                local now_epoch=$(date +%s)
-                if [ "$start_epoch" -gt 0 ] 2>/dev/null; then
-                    uptime_str=$(format_duration $((now_epoch - start_epoch)))
-                fi
-            fi
+            local uptime_str
+            uptime_str=$(format_duration "$(get_container_uptime_secs "$cname")")
 
             # Get traffic
             local traffic
@@ -3417,7 +4298,8 @@ show_status() {
             if [ "$c_rtype" = "bridge" ]; then
                 local bl=$(get_bridge_line $i)
                 if [ -n "$bl" ]; then
-                    echo -e "    Bridge Line: ${DIM}${bl:0:120}...${NC}"
+                    # Whole, or it is useless when copied
+                    echo -e "    Bridge Line: ${DIM}${bl}${NC}"
                 fi
             fi
         else
@@ -3434,7 +4316,7 @@ show_status() {
             local sf_conns=$(echo "$sf_stats" | awk '{print $1}')
             local sf_in=$(echo "$sf_stats" | awk '{print $2}')
             local sf_out=$(echo "$sf_stats" | awk '{print $3}')
-            echo -e "    Status: ${GREEN}RUNNING${NC}"
+            echo -e "    Status: ${GREEN}RUNNING${NC} ($(count_snowflake_running) of ${SNOWFLAKE_COUNT:-1} instance(s))"
             echo -e "    Connections: ${sf_conns:-0}  Traffic: ↓ $(format_bytes ${sf_in:-0})  ↑ $(format_bytes ${sf_out:-0})"
         else
             echo -e "    Status: ${RED}STOPPED${NC}"
@@ -3454,6 +4336,15 @@ show_status() {
         else
             echo -e "    Status: ${RED}STOPPED${NC}"
         fi
+        echo ""
+    fi
+
+    # WebTunnel status
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+        echo -e "  ${BOLD}WebTunnel Bridge:${NC}"
+        show_webtunnel_status
+        local wt_line=$(get_webtunnel_line)
+        [ -z "$wt_line" ] || echo -e "    Bridge Line: ${DIM}${wt_line}${NC}"
         echo ""
     fi
 
@@ -3477,9 +4368,9 @@ show_status() {
     local total_containers=$count
     local total_running=$running
     if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
-        total_containers=$((total_containers + 1))
+        total_containers=$((total_containers + ${SNOWFLAKE_COUNT:-1}))
         if is_snowflake_running; then
-            total_running=$((total_running + 1))
+            total_running=$((total_running + $(count_snowflake_running)))
             local sf_stats=$(get_snowflake_stats 2>/dev/null)
             local sf_in=$(echo "$sf_stats" | awk '{print $2}')
             local sf_out=$(echo "$sf_stats" | awk '{print $3}')
@@ -3492,6 +4383,16 @@ show_status() {
         if is_unbounded_running; then
             total_running=$((total_running + 1))
         fi
+    fi
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+        total_containers=$((total_containers + 1))
+        local wt_run wt_in wt_out wt_circ wt_conn
+        read -r wt_run wt_in wt_out wt_circ wt_conn _ <<< "$(get_relay_sample webtunnel)"
+        total_running=$((total_running + wt_run))
+        total_read=$((total_read + wt_in))
+        total_written=$((total_written + wt_out))
+        total_circuits=$((total_circuits + wt_circ))
+        total_conns=$((total_conns + wt_conn))
     fi
     if [ "$MTPROXY_ENABLED" = "true" ]; then
         total_containers=$((total_containers + 1))
@@ -3520,73 +4421,127 @@ show_status() {
 #═══════════════════════════════════════════════════════════════════════
 
 backup_keys() {
-    load_settings
-    local count=${CONTAINER_COUNT:-1}
-    mkdir -p "$BACKUP_DIR"
+    load_settings || return 1
+    local i fp backup_file rc=0
 
-    local timestamp=$(date '+%Y%m%d_%H%M%S')
+    if [ -z "$(relay_ids)" ]; then
+        log_info "Proxy-only mode: there are no relay keys to back up."
+        return 0
+    fi
 
-    for i in $(seq 1 $count); do
-        local vname=$(get_volume_name $i)
-        local backup_file="$BACKUP_DIR/tor_keys_relay${i}_${timestamp}.tar.gz"
-
-        if docker volume inspect "$vname" &>/dev/null; then
-            ( umask 077; docker run --rm -v "${vname}:/data:ro" alpine \
-                sh -c 'cd /data && tar -czf - keys fingerprint pt_state state 2>/dev/null || tar -czf - keys fingerprint state 2>/dev/null' \
-                > "$backup_file" 2>/dev/null )
-
-            if [ -s "$backup_file" ]; then
-                chmod 600 "$backup_file"
-                local fp=$(get_tor_fingerprint $i)
-                log_success "Relay $i backed up: $backup_file"
-                if [ -n "$fp" ]; then
-                    echo -e "    Fingerprint: ${DIM}${fp}${NC}"
-                fi
-            else
-                rm -f "$backup_file"
-                log_warn "Relay $i: No key data found to backup"
-            fi
+    ensure_image alpine:latest || return 1
+    for i in $(relay_ids); do
+        if ! docker volume inspect "$(get_volume_name $i)" &>/dev/null; then
+            log_warn "$(relay_label $i): Volume $(get_volume_name $i) does not exist"
+            rc=1
+        elif backup_file=$(backup_relay_volume $i); then
+            log_success "$(relay_label $i) backed up: $backup_file"
+            fp=$(get_tor_fingerprint $i)
+            [ -n "$fp" ] && echo -e "    Fingerprint: ${DIM}${fp}${NC}"
         else
-            log_warn "Relay $i: Volume $vname does not exist"
+            log_warn "$(relay_label $i): No key data found to backup"
+            rc=1
         fi
     done
 
-    # Rotate old backups — keep only the 10 most recent per relay
-    for i in $(seq 1 $count); do
-        local old_backups
-        old_backups=$(find "$BACKUP_DIR" -maxdepth 1 -name "tor_keys_relay${i}_*.tar.gz" 2>/dev/null | sort -r | tail -n +11)
-        if [ -n "$old_backups" ]; then
-            echo "$old_backups" | xargs rm -f 2>/dev/null
-            log_info "Rotated old backups for relay $i (keeping 10 most recent)"
+    # Keep the 10 newest backups of the current identity of each relay. A backup of
+    # another identity may be the only copy of it: never delete these.
+    local old_backups f n
+    for i in $(relay_ids); do
+        fp=$(get_tor_fingerprint $i)
+        [ -n "$fp" ] || continue
+        old_backups=() n=0
+        while IFS= read -r f; do
+            [ "$(tar -xzOf "$f" fingerprint 2>/dev/null | awk '{print $2; exit}')" = "$fp" ] || continue
+            n=$((n + 1))
+            [ "$n" -le 10 ] || old_backups+=("$f")
+        done < <(find "$BACKUP_DIR" -maxdepth 1 -name "$(backup_prefix $i)_*.tar.gz" 2>/dev/null | sort -r)
+        if [ ${#old_backups[@]} -gt 0 ]; then
+            rm -f "${old_backups[@]}"
+            log_info "Rotated old backups of $(relay_label $i) (keeping 10 most recent)"
         fi
     done
+    return $rc
+}
+
+# Check that a file is a backup this relay can use
+check_backup_file() {
+    local file="$1" idx="$2" list kind="relay" want="relay"
+    # Validate the name (it ends up in a command inside a container)
+    if [[ ! "$(basename "$file")" =~ ^tor_keys_(relay[0-9]+|webtunnel)_[0-9]+_[0-9]+\.tar\.gz$ ]]; then
+        log_error "Invalid backup filename: $(basename "$file")"
+        return 1
+    fi
+    if ! list=$(tar -tzf "$file" 2>/dev/null) || ! grep -qx 'keys/secret_id_key' <<< "$list"; then
+        log_error "Backup is damaged or has no relay key in it: $(basename "$file")"
+        return 1
+    fi
+    if [ "$idx" = "webtunnel" ]; then
+        [ "$WEBTUNNEL_ENABLED" = "true" ] && return 0
+        log_error "This backup is for a WebTunnel bridge. Enable WebTunnel in the menu first."
+        return 1
+    fi
+    if [ "$idx" -gt "${CONTAINER_COUNT:-1}" ]; then
+        log_error "This backup is for relay $idx, but only ${CONTAINER_COUNT:-1} relay(s) are configured. Add the relay first."
+        return 1
+    fi
+    grep -q '^pt_state' <<< "$list" && kind="bridge"
+    [ "$(get_container_relay_type "$idx")" = "bridge" ] && want="bridge"
+    if [ "$kind" != "$want" ]; then
+        log_error "This backup is of a ${kind}, but relay $idx is set up as a $(get_container_relay_type "$idx")."
+        log_error "Using it would link a secret bridge to a public relay. Change the type of relay $idx first."
+        return 1
+    fi
+}
+
+# Put the identity from a backup into a relay's volume. The current one is only
+# replaced after the backup has been unpacked completely.
+restore_relay_volume() {
+    local file="$1" idx="$2"
+    local vname
+    vname=$(get_volume_name "$idx")
+    docker volume create "$vname" >/dev/null 2>&1 || true
+    docker run --rm -i -v "${vname}:/data" alpine sh -c '
+        rm -rf /data/.restore && mkdir /data/.restore && cd /data/.restore \
+            && tar -xzf - && [ -f keys/secret_id_key ] || { rm -rf /data/.restore; exit 1; }
+        cd /data
+        rm -rf keys fingerprint fingerprint-ed25519 pt_state state webtunnel-url
+        for f in keys fingerprint fingerprint-ed25519 pt_state state webtunnel-url; do
+            [ ! -e ".restore/$f" ] || mv ".restore/$f" "$f" || exit 1
+        done
+        rm -rf .restore' < "$file" >/dev/null 2>&1 || return 1
+    clear_relay_cache "$idx"
+    if [ "$idx" = "webtunnel" ]; then
+        # The secret path is part of the bridge line. With another domain the old line is lost anyway.
+        local url
+        url=$(tar -xzOf "$file" webtunnel-url 2>/dev/null)
+        if [[ "$url" =~ ^https://([^/]+)/([A-Za-z0-9_-]{8,64})$ ]] && [ "${BASH_REMATCH[1]}" = "$WEBTUNNEL_DOMAIN" ]; then
+            WEBTUNNEL_PATH="${BASH_REMATCH[2]}"
+        else
+            log_warn "The backup was made with another domain. Share the new bridge line with your users."
+        fi
+    fi
 }
 
 restore_keys() {
-    load_settings
+    load_settings || return 1
 
-    if [ ! -d "$BACKUP_DIR" ]; then
-        log_warn "No backups directory found."
-        return 1
-    fi
-
-    local backups=()
+    local backups=() f
     while IFS= read -r -d '' f; do
         backups+=("$f")
     done < <(find "$BACKUP_DIR" -maxdepth 1 -name 'tor_keys_*.tar.gz' -print0 2>/dev/null | sort -z -r)
 
     if [ ${#backups[@]} -eq 0 ]; then
-        log_warn "No backup files found."
+        log_warn "No backup files found in $BACKUP_DIR."
         return 1
     fi
 
     echo ""
     echo -e "${CYAN}  Available Backups:${NC}"
     echo ""
-    local idx=1
+    local idx=1 backup choice="" confirm=""
     for backup in "${backups[@]}"; do
-        local fname=$(basename "$backup")
-        echo -e "    ${GREEN}${idx}.${NC} $fname"
+        echo -e "    ${GREEN}${idx}.${NC} $(basename "$backup")"
         idx=$((idx + 1))
     done
     echo ""
@@ -3597,87 +4552,76 @@ restore_keys() {
         return 0
     fi
 
-    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt ${#backups[@]} ]; then
+    if ! [[ "$choice" =~ ^[1-9][0-9]{0,3}$ ]] || [ "$choice" -gt ${#backups[@]} ]; then
         log_error "Invalid selection."
         return 1
     fi
 
+    # The file name says which relay this backup is for
     local selected="${backups[$((choice - 1))]}"
     local target_relay=1
-
-    # Try to detect which relay this backup is for
-    local fname=$(basename "$selected")
-    if [[ "$fname" =~ relay([0-9]+) ]]; then
-        target_relay="${BASH_REMATCH[1]}"
-    fi
+    [[ "$(basename "$selected")" =~ relay([0-9]+) ]] && target_relay="${BASH_REMATCH[1]}"
+    [[ "$(basename "$selected")" != tor_keys_webtunnel_* ]] || target_relay="webtunnel"
+    check_backup_file "$selected" "$target_relay" || return 1
 
     echo ""
-    read -p "  Restore to relay container $target_relay? [Y/n] " confirm < /dev/tty || true
-    if [[ "$confirm" =~ ^[Nn]$ ]]; then
-        return 0
-    fi
+    echo -e "  This replaces the current identity of: $(relay_label $target_relay). The current one is backed up first."
+    read -p "  Restore to $(get_container_name $target_relay)? [y/N] " confirm < /dev/tty || true
+    [[ "$confirm" =~ ^[Yy]$ ]] || return 0
 
     local vname=$(get_volume_name $target_relay)
-    local cname=$(get_container_name $target_relay)
+    stop_container "$(get_container_name $target_relay)" 35 || return 1
 
-    # Stop container
-    docker stop --timeout 30 "$cname" 2>/dev/null || true
-
-    # Ensure volume exists
-    docker volume create "$vname" 2>/dev/null || true
-
-    # Validate backup filename (prevent path traversal)
-    local restore_basename
-    restore_basename=$(basename "$selected")
-    if [[ ! "$restore_basename" =~ ^tor_keys_relay[0-9]+_[0-9]+_[0-9]+\.tar\.gz$ ]]; then
-        log_error "Invalid backup filename: $restore_basename"
-        return 1
+    if [ -n "$(get_volume_kind "$vname")" ]; then
+        local saved
+        if ! saved=$(backup_relay_volume "$target_relay"); then
+            log_error "Could not back up the current identity. Nothing was changed."
+            run_relay_container $target_relay
+            return 1
+        fi
+        log_info "Current identity saved: $saved"
     fi
 
-    # Validate backup integrity
-    if ! tar -tzf "$selected" &>/dev/null; then
-        log_error "Backup file is corrupt or not a valid tar.gz: $restore_basename"
-        return 1
+    if restore_relay_volume "$selected" "$target_relay"; then
+        log_success "Keys restored: $(relay_label $target_relay)"
+        # The path of a WebTunnel bridge comes back with its keys
+        [ "$target_relay" != "webtunnel" ] || save_settings || return 1
+        run_relay_container $target_relay || return 1
+        apply_relay_family
+        return 0
     fi
-
-    # Restore from backup
-    if docker run --rm -v "${vname}:/data" -v "$(dirname "$selected"):/backup:ro" alpine \
-        sh -c "cd /data && tar -xzf '/backup/$restore_basename'" 2>/dev/null; then
-        log_success "Keys restored to relay $target_relay"
-        # Restart container
-        docker start "$cname" 2>/dev/null || run_relay_container $target_relay
-    else
-        log_error "Failed to restore keys"
-        return 1
-    fi
+    log_error "Failed to restore keys"
+    run_relay_container $target_relay
+    return 1
 }
 
 check_and_offer_backup_restore() {
-    if [ ! -d "$BACKUP_DIR" ]; then
-        return 0
-    fi
+    # On a reinstall the volumes still hold the identity: nothing to restore
+    local i latest candidate restore_choice files=() relays=()
+    [ -d "$BACKUP_DIR" ] || return 0
+    for i in $(relay_ids); do
+        # The newest one that fits this relay
+        latest=""
+        while IFS= read -r candidate; do
+            check_backup_file "$candidate" "$i" >/dev/null 2>&1 && latest="$candidate" && break
+        done < <(find "$BACKUP_DIR" -maxdepth 1 -name "$(backup_prefix $i)_*.tar.gz" 2>/dev/null | sort -r)
+        [ -n "$latest" ] || continue
+        ensure_image alpine:latest || return 1
+        [ -z "$(get_volume_kind "$(get_volume_name $i)")" ] || continue
+        files+=("$latest")
+        relays+=("$i")
+    done
+    [ ${#files[@]} -gt 0 ] || return 0
 
-    local latest_backup
-    latest_backup=$(find "$BACKUP_DIR" -maxdepth 1 -name 'tor_keys_*.tar.gz' -print 2>/dev/null | sort -r | head -1)
-
-    if [ -z "$latest_backup" ]; then
-        return 0
-    fi
-
-    local backup_filename=$(basename "$latest_backup")
-
-    # Validate filename to prevent path traversal
-    if ! [[ "$backup_filename" =~ ^tor_keys_relay[0-9]+_[0-9]+_[0-9]+\.tar\.gz$ ]]; then
-        log_warn "Backup filename has unexpected format: $backup_filename — skipping"
-        return 0
-    fi
     echo ""
     echo -e "${CYAN}═══════════════════════════════════════════════════════════════════${NC}"
     echo -e "${CYAN}  📁 PREVIOUS RELAY IDENTITY BACKUP FOUND${NC}"
     echo -e "${CYAN}═══════════════════════════════════════════════════════════════════${NC}"
     echo ""
     echo -e "  A backup of your relay identity keys was found:"
-    echo -e "    ${YELLOW}File:${NC} $backup_filename"
+    for i in "${!files[@]}"; do
+        echo -e "    ${YELLOW}$(relay_label ${relays[$i]}):${NC} $(basename "${files[$i]}")"
+    done
     echo ""
     echo -e "  Restoring will:"
     echo -e "    • Preserve your relay's identity on the Tor network"
@@ -3688,44 +4632,28 @@ check_and_offer_backup_restore() {
     echo ""
 
     while true; do
-        read -p "  Restore your previous relay identity? (y/n): " restore_choice < /dev/tty || true
-
+        restore_choice=""
+        read -p "  Restore your previous relay identity? (y/n): " restore_choice < /dev/tty || {
+            echo ""
+            log_info "No answer: not restoring. You can do it later with: torware restore"
+            return 0
+        }
         if [[ "$restore_choice" =~ ^[Yy]$ ]]; then
             echo ""
-            log_info "Restoring relay identity from backup..."
-
-            # Determine target relay
-            local target_relay=1
-            if [[ "$backup_filename" =~ relay([0-9]+) ]]; then
-                target_relay="${BASH_REMATCH[1]}"
-            fi
-
-            local vname=$(get_volume_name $target_relay)
-            docker volume create "$vname" 2>/dev/null || true
-
-            local restore_ok=false
-            if docker run --rm -v "${vname}:/data" -v "$BACKUP_DIR":/backup:ro alpine \
-                sh -c 'cd /data && tar -xzf "/backup/$1"' -- "$backup_filename" 2>/dev/null; then
-                restore_ok=true
-            fi
-
-            if [ "$restore_ok" = "true" ]; then
-                log_success "Relay identity restored successfully!"
-                echo ""
-                return 0
-            else
-                log_error "Failed to restore backup. Proceeding with fresh install."
-                echo ""
-                return 1
-            fi
+            for i in "${!files[@]}"; do
+                if restore_relay_volume "${files[$i]}" "${relays[$i]}"; then
+                    log_success "$(relay_label ${relays[$i]}): identity restored"
+                else
+                    log_error "$(relay_label ${relays[$i]}): could not restore. It starts with a new identity."
+                fi
+            done
+            return 0
         elif [[ "$restore_choice" =~ ^[Nn]$ ]]; then
             echo ""
             log_info "Skipping restore. A new relay identity will be generated."
-            echo ""
-            return 1
-        else
-            echo "  Please enter y or n."
+            return 0
         fi
+        echo "  Please enter y or n."
     done
 }
 
@@ -3736,18 +4664,19 @@ check_and_offer_backup_restore() {
 setup_autostart() {
     log_info "Setting up auto-start on boot..."
 
-    if [ "$HAS_SYSTEMD" = "true" ]; then
+    if has_systemd; then
+        # Wants, not Requires: a Docker restart or upgrade must not leave Torware stopped
         cat > /etc/systemd/system/torware.service << EOF
 [Unit]
 Description=Torware Service
-After=network.target docker.service
-Requires=docker.service
+Wants=docker.service network-online.target
+After=docker.service network-online.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-TimeoutStartSec=300
-TimeoutStopSec=120
+TimeoutStartSec=900
+TimeoutStopSec=300
 ExecStart=/usr/local/bin/torware start
 ExecStop=/usr/local/bin/torware stop
 
@@ -3757,8 +4686,11 @@ EOF
 
         systemctl daemon-reload 2>/dev/null || true
         systemctl enable torware.service 2>/dev/null || true
-        systemctl start torware.service 2>/dev/null || true
-        log_success "Systemd service created, enabled, and started"
+        if systemctl start --no-block torware.service 2>/dev/null; then
+            log_success "Systemd service created, enabled, and started"
+        else
+            log_warn "Systemd service created, but it did not start. See: systemctl status torware"
+        fi
 
     elif command -v rc-update &>/dev/null; then
         cat > /etc/init.d/torware << 'EOF'
@@ -3781,7 +4713,7 @@ stop() {
     eend $?
 }
 status() {
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^torware'; then
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qE '^(torware|snowflake-proxy|unbounded-proxy|mtproxy)'; then
         einfo "Torware is running"
         return 0
     else
@@ -3817,7 +4749,7 @@ case "$1" in
         /usr/local/bin/torware restart
         ;;
     status)
-        docker ps | grep -q torware && echo "Running" || echo "Stopped"
+        docker ps --format '{{.Names}}' | grep -qE '^(torware|snowflake-proxy|unbounded-proxy|mtproxy)' && echo "Running" || echo "Stopped"
         ;;
     *)
         echo "Usage: $0 {start|stop|restart|status}"
@@ -3843,7 +4775,7 @@ EOF
 #═══════════════════════════════════════════════════════════════════════
 
 run_doctor() {
-    load_settings
+    load_settings || true
     local issues=0
     local warnings=0
 
@@ -3860,28 +4792,29 @@ run_doctor() {
 
     # Check disk space
     echo -n "    Disk space:           "
-    local free_space=$(df -BG "$INSTALL_DIR" 2>/dev/null | awk 'NR==2 {print $4}' | tr -d 'G')
+    local free_space=$(df -Pk "$INSTALL_DIR" 2>/dev/null | awk 'NR==2 {printf "%d", $4/1048576}')
+    [ -n "$free_space" ] || free_space=$(df -Pk / 2>/dev/null | awk 'NR==2 {printf "%d", $4/1048576}')
     if [ "${free_space:-0}" -ge 5 ] 2>/dev/null; then
         echo -e "${GREEN}OK${NC} (${free_space}GB free)"
     elif [ "${free_space:-0}" -ge 2 ] 2>/dev/null; then
         echo -e "${YELLOW}LOW${NC} (${free_space}GB free - recommend 5GB+)"
-        ((warnings++))
+        warnings=$((warnings + 1))
     else
         echo -e "${RED}CRITICAL${NC} (${free_space:-?}GB free)"
-        ((issues++))
+        issues=$((issues + 1))
     fi
 
     # Check RAM
     echo -n "    Available RAM:        "
-    local free_ram=$(free -m 2>/dev/null | awk '/^Mem:/ {print $7}')
+    local free_ram=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null)
     if [ "${free_ram:-0}" -ge 512 ] 2>/dev/null; then
         echo -e "${GREEN}OK${NC} (${free_ram}MB available)"
     elif [ "${free_ram:-0}" -ge 256 ] 2>/dev/null; then
         echo -e "${YELLOW}LOW${NC} (${free_ram}MB available)"
-        ((warnings++))
+        warnings=$((warnings + 1))
     else
         echo -e "${RED}CRITICAL${NC} (${free_ram:-?}MB available)"
-        ((issues++))
+        issues=$((issues + 1))
     fi
 
     # Check CPU load
@@ -3893,7 +4826,7 @@ run_doctor() {
         echo -e "${GREEN}OK${NC} (${load_pct}%)"
     else
         echo -e "${YELLOW}HIGH${NC} (${load_pct}%)"
-        ((warnings++))
+        warnings=$((warnings + 1))
     fi
 
     echo ""
@@ -3906,25 +4839,29 @@ run_doctor() {
         echo -e "${GREEN}OK${NC} (v${docker_ver})"
     else
         echo -e "${RED}FAILED${NC} - Docker is not running"
-        ((issues++))
+        issues=$((issues + 1))
     fi
 
-    # Check Docker images
-    echo -n "    Bridge image:         "
-    if docker image inspect "$BRIDGE_IMAGE" &>/dev/null; then
-        echo -e "${GREEN}OK${NC}"
-    else
-        echo -e "${YELLOW}NOT PULLED${NC} (will download on first run)"
-        ((warnings++))
+    # Check the Docker images this setup uses
+    local _img _imgs="" _di
+    for _di in $(seq 1 ${CONTAINER_COUNT:-1}); do _imgs+="$(get_docker_image $_di)"$'\n'; done
+    [ "$SNOWFLAKE_ENABLED" = "true" ] && _imgs+="$SNOWFLAKE_IMAGE"$'\n'
+    [ "$UNBOUNDED_ENABLED" = "true" ] && _imgs+="$UNBOUNDED_IMAGE"$'\n'
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+        _imgs+="$WEBTUNNEL_IMAGE"$'\n'
+        [ "$WEBTUNNEL_WEB" = "own" ] || _imgs+="$WEBTUNNEL_WEB_IMAGE"$'\n'
     fi
-
-    echo -n "    Relay image:          "
-    if docker image inspect "$RELAY_IMAGE" &>/dev/null; then
-        echo -e "${GREEN}OK${NC}"
-    else
-        echo -e "${YELLOW}NOT PULLED${NC}"
-        ((warnings++))
-    fi
+    [ "$MTPROXY_ENABLED" = "true" ] && _imgs+="$MTPROXY_IMAGE"$'\n'
+    while read -r _img; do
+        [ -n "$_img" ] || continue
+        echo -n "    Image ${_img}: "
+        if docker image inspect "$_img" &>/dev/null; then
+            echo -e "${GREEN}OK${NC}"
+        else
+            echo -e "${YELLOW}NOT PULLED${NC} (will download on next start)"
+            warnings=$((warnings + 1))
+        fi
+    done < <(printf '%s' "$_imgs" | sort -u)
 
     echo ""
     echo -e "  ${BOLD}[Network Connectivity]${NC}"
@@ -3937,38 +4874,51 @@ run_doctor() {
         echo -e "${GREEN}OK${NC} (via Google)"
     else
         echo -e "${RED}FAILED${NC} - No internet connectivity"
-        ((issues++))
+        issues=$((issues + 1))
     fi
 
     # Check DNS resolution
     echo -n "    DNS resolution:       "
-    if host torproject.org &>/dev/null || nslookup torproject.org &>/dev/null 2>&1; then
+    if getent hosts torproject.org &>/dev/null || nslookup torproject.org &>/dev/null; then
         echo -e "${GREEN}OK${NC}"
     else
         echo -e "${RED}FAILED${NC} - DNS not working"
-        ((issues++))
+        issues=$((issues + 1))
     fi
 
     # Check external IP
     echo -n "    External IP:          "
-    local ext_ip=$(get_external_ip 2>/dev/null)
+    local ext_ip=$(get_public_ip 2>/dev/null)
     if [ -n "$ext_ip" ]; then
         echo -e "${GREEN}OK${NC} (${ext_ip})"
     else
         echo -e "${YELLOW}UNKNOWN${NC} - Could not detect"
-        ((warnings++))
+        warnings=$((warnings + 1))
     fi
 
-    # Check if ORPort is likely reachable
-    echo -n "    ORPort reachability:  "
-    local orport=${ORPORT_BASE:-9001}
-    if command -v nc &>/dev/null && timeout 3 nc -z 127.0.0.1 "$orport" 2>/dev/null; then
-        echo -e "${GREEN}OK${NC} (port $orport listening)"
-    elif docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^torware"; then
-        echo -e "${GREEN}OK${NC} (container running)"
-    else
-        echo -e "${YELLOW}NOT TESTED${NC} (container not running)"
-    fi
+    # Check the relay ports. This only shows that Tor listens here; whether the firewall
+    # lets the world in is something Tor tests itself (see the log), or "torware reachable".
+    local _pi _pp _ports
+    for _pi in $(seq 1 ${CONTAINER_COUNT:-1}); do
+        container_running "$(get_container_name $_pi)" || continue
+        _ports=$(get_container_orport $_pi)
+        [ "$(get_container_relay_type $_pi)" = "bridge" ] && _ports+=" $(get_container_ptport $_pi)"
+        for _pp in $_ports; do
+            echo -n "    Relay $_pi port $_pp:   "
+            if port_in_use "$_pp"; then
+                echo -e "${GREEN}LISTENING${NC} (must also be open in your firewall)"
+            else
+                echo -e "${YELLOW}NOT LISTENING YET${NC}"
+                warnings=$((warnings + 1))
+            fi
+        done
+        echo -n "    Relay $_pi from outside: "
+        if docker logs "$(get_container_name $_pi)" 2>&1 | grep -qi "self-testing indicates your ORPort.*reachable"; then
+            echo -e "${GREEN}REACHABLE${NC} (tested by Tor)"
+        else
+            echo -e "${YELLOW}NOT CONFIRMED${NC} (Tor has not reported it yet. Test it now: torware reachable)"
+        fi
+    done
 
     echo ""
     echo -e "  ${BOLD}[Configuration]${NC}"
@@ -3976,21 +4926,20 @@ run_doctor() {
     # Check settings file
     echo -n "    Settings file:        "
     if [ -f "$INSTALL_DIR/settings.conf" ]; then
-        # Validate format
-        if grep -vE '^\s*$|^\s*#|^[A-Za-z_][A-Za-z0-9_]*='\''[^'\'']*'\''$|^[A-Za-z_][A-Za-z0-9_]*=[0-9]+$|^[A-Za-z_][A-Za-z0-9_]*=(true|false)$' "$INSTALL_DIR/settings.conf" 2>/dev/null | grep -q .; then
-            echo -e "${RED}INVALID${NC} - Contains unsafe content"
-            ((issues++))
+        if ! ( read_settings_file "$INSTALL_DIR/settings.conf" ) &>/dev/null; then
+            echo -e "${RED}INVALID${NC} - a line is not KEY='value'"
+            issues=$((issues + 1))
         else
             echo -e "${GREEN}OK${NC}"
         fi
     else
         echo -e "${YELLOW}MISSING${NC}"
-        ((warnings++))
+        warnings=$((warnings + 1))
     fi
 
     # Check data volumes
     echo -n "    Data volumes:         "
-    local vol_count=$(docker volume ls --format '{{.Name}}' 2>/dev/null | grep -c "^relay-data" || echo 0)
+    local vol_count=$(docker volume ls --format '{{.Name}}' 2>/dev/null | grep -c "^relay-data" || true)
     if [ "$vol_count" -gt 0 ]; then
         echo -e "${GREEN}OK${NC} (${vol_count} volume(s))"
     else
@@ -3999,12 +4948,14 @@ run_doctor() {
 
     # Check relay keys backup
     echo -n "    Relay key backups:    "
-    local backup_count=$(ls -1 "$BACKUP_DIR"/*.tar.gz 2>/dev/null | wc -l)
-    if [ "$backup_count" -gt 0 ]; then
+    local backup_count=$(find "$BACKUP_DIR" -maxdepth 1 -name '*.tar.gz' 2>/dev/null | wc -l)
+    if [ -z "$(relay_ids)" ]; then
+        echo -e "${GREEN}N/A${NC} (no relays)"
+    elif [ "$backup_count" -gt 0 ]; then
         echo -e "${GREEN}OK${NC} (${backup_count} backup(s))"
     else
         echo -e "${YELLOW}NONE${NC} - Consider running 'torware backup'"
-        ((warnings++))
+        warnings=$((warnings + 1))
     fi
 
     echo ""
@@ -4016,19 +4967,20 @@ run_doctor() {
         for i in $(seq 1 $count); do
             local cname=$(get_container_name $i)
             echo -n "    ${cname}:  "
-            if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
+            if container_running "$cname"; then
                 local health=$(docker inspect --format='{{.State.Health.Status}}' "$cname" 2>/dev/null || echo "none")
                 case "$health" in
                     healthy) echo -e "${GREEN}HEALTHY${NC}" ;;
-                    unhealthy) echo -e "${RED}UNHEALTHY${NC}"; ((issues++)) ;;
+                    unhealthy) echo -e "${RED}UNHEALTHY${NC}"; issues=$((issues + 1)) ;;
                     starting) echo -e "${YELLOW}STARTING${NC}" ;;
                     *) echo -e "${GREEN}RUNNING${NC} (no health check)" ;;
                 esac
-            elif docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
+            elif container_exists "$cname"; then
                 echo -e "${RED}STOPPED${NC}"
-                ((issues++))
+                issues=$((issues + 1))
             else
-                echo -e "${DIM}NOT CREATED${NC}"
+                echo -e "${RED}NOT CREATED${NC} (run: torware start)"
+                issues=$((issues + 1))
             fi
         done
     fi
@@ -4036,11 +4988,11 @@ run_doctor() {
     # Check proxy containers
     if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
         echo -n "    snowflake-proxy:      "
-        if is_snowflake_running; then
-            echo -e "${GREEN}RUNNING${NC}"
+        if [ "$(count_snowflake_running)" -ge "${SNOWFLAKE_COUNT:-1}" ]; then
+            echo -e "${GREEN}RUNNING${NC} (${SNOWFLAKE_COUNT:-1} instance(s))"
         else
-            echo -e "${RED}STOPPED${NC}"
-            ((issues++))
+            echo -e "${RED}STOPPED${NC} ($(count_snowflake_running) of ${SNOWFLAKE_COUNT:-1} running)"
+            issues=$((issues + 1))
         fi
     fi
 
@@ -4050,7 +5002,22 @@ run_doctor() {
             echo -e "${GREEN}RUNNING${NC}"
         else
             echo -e "${RED}STOPPED${NC}"
-            ((issues++))
+            issues=$((issues + 1))
+        fi
+    fi
+
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+        local _problem
+        echo -n "    torware-webtunnel:    "
+        if ! is_webtunnel_running; then
+            echo -e "${RED}STOPPED${NC}"
+            issues=$((issues + 1))
+        elif _problem=$(check_webtunnel_web); then
+            echo -e "${GREEN}RUNNING${NC} (https://${WEBTUNNEL_DOMAIN} works)"
+        else
+            echo -e "${RED}WEBSITE DOES NOT WORK${NC}"
+            echo -e "      ${_problem}"
+            issues=$((issues + 1))
         fi
     fi
 
@@ -4060,7 +5027,7 @@ run_doctor() {
             echo -e "${GREEN}RUNNING${NC}"
         else
             echo -e "${RED}STOPPED${NC}"
-            ((issues++))
+            issues=$((issues + 1))
         fi
     fi
 
@@ -4077,7 +5044,7 @@ run_doctor() {
     echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
     echo ""
 
-    return $issues
+    [ "$issues" -eq 0 ]
 }
 
 #═══════════════════════════════════════════════════════════════════════
@@ -4085,7 +5052,7 @@ run_doctor() {
 #═══════════════════════════════════════════════════════════════════════
 
 health_check() {
-    load_settings
+    load_settings || return 1
     local count=${CONTAINER_COUNT:-1}
     local all_ok=true
 
@@ -4112,7 +5079,7 @@ health_check() {
 
         # 2. Container exists
         echo -n "  Container exists:     "
-        if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
+        if container_exists "$cname"; then
             echo -e "${GREEN}OK${NC}"
         else
             echo -e "${RED}NOT FOUND${NC}"
@@ -4122,7 +5089,7 @@ health_check() {
 
         # 3. Container running
         echo -n "  Container running:    "
-        if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
+        if container_running "$cname"; then
             echo -e "${GREEN}OK${NC}"
         else
             echo -e "${RED}STOPPED${NC}"
@@ -4150,6 +5117,7 @@ health_check() {
             echo -e "${GREEN}OK (port $controlport)${NC}"
         else
             echo -e "${YELLOW}NOT ACCESSIBLE (port $controlport)${NC}"
+            all_ok=false
         fi
 
         # 6. Cookie auth
@@ -4191,59 +5159,30 @@ health_check() {
             echo -e "${YELLOW}NOT YET GENERATED${NC}"
         fi
 
-        # 10. Logs check
-        echo -n "  Recent activity:      "
-        local recent_logs
-        recent_logs=$(docker logs --tail 30 "$cname" 2>&1)
-        if echo "$recent_logs" | grep -qi "bootstrapped 100%\|self-testing indicates"; then
+        # 10. Connection to the Tor network
+        echo -n "  Tor network:          "
+        local pct
+        pct=$(controlport_query "$controlport" "GETINFO status/bootstrap-phase" 2>/dev/null | sed -n 's/.*PROGRESS=\([0-9]*\).*/\1/p' | head -1)
+        if [ "$pct" = "100" ]; then
             echo -e "${GREEN}OK (fully bootstrapped)${NC}"
-        elif echo "$recent_logs" | grep -qi "bootstrapped"; then
-            local pct
-            pct=$(echo "$recent_logs" | sed -n 's/.*Bootstrapped \([0-9]*\).*/\1/p' | tail -1)
+        elif [ -n "$pct" ]; then
             echo -e "${YELLOW}Bootstrapping (${pct}%)${NC}"
+            all_ok=false
         else
-            echo -e "${YELLOW}Checking...${NC}"
+            echo -e "${YELLOW}No answer from Tor${NC}"
+            all_ok=false
         fi
     done
 
     echo ""
 
-    # 11. GeoIP (bridges use Tor's built-in CLIENTS_SEEN; relays need system GeoIP)
-    echo -n "  GeoIP available:      "
-    if command -v geoiplookup &>/dev/null; then
-        echo -e "${GREEN}OK (geoiplookup)${NC}"
-    elif command -v mmdblookup &>/dev/null; then
-        echo -e "${GREEN}OK (mmdblookup)${NC}"
-    else
-        # Check if any non-bridge containers exist
-        local _needs_geoip=false
-        for _gi in $(seq 1 $count); do
-            [ "$(get_container_relay_type $_gi)" != "bridge" ] && _needs_geoip=true
-        done
-        if [ "$_needs_geoip" = "true" ]; then
-            echo -e "${YELLOW}NOT INSTALLED (needed for relay country stats)${NC}"
-        else
-            echo -e "${GREEN}N/A (bridges use Tor's built-in country data)${NC}"
-        fi
-    fi
-
-    # 12. netcat
+    # 11. netcat
     echo -n "  netcat available:     "
     if command -v nc &>/dev/null || command -v ncat &>/dev/null; then
         echo -e "${GREEN}OK${NC}"
     else
         echo -e "${RED}NOT INSTALLED (ControlPort queries will fail)${NC}"
         all_ok=false
-    fi
-
-    # 13. od (used for cookie hex conversion — always available in Alpine/busybox)
-    echo -n "  od available:         "
-    if command -v od &>/dev/null; then
-        echo -e "${GREEN}OK (host)${NC}"
-    elif docker image inspect alpine &>/dev/null; then
-        echo -e "${GREEN}OK (Alpine has od via busybox)${NC}"
-    else
-        echo -e "${YELLOW}UNCHECKED (Alpine image not cached)${NC}"
     fi
 
     # Snowflake proxy health
@@ -4255,7 +5194,7 @@ health_check() {
             echo -e "  ${BOLD}--- ${_sfn} ---${NC}"
 
             echo -n "  Container running:    "
-            if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${_sfn}$"; then
+            if container_running "$_sfn"; then
                 echo -e "${GREEN}OK${NC}"
             else
                 echo -e "${RED}STOPPED${NC}"
@@ -4294,6 +5233,36 @@ health_check() {
         fi
     fi
 
+    # WebTunnel health
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+        local _wt_pct _wt_problem
+        echo ""
+        echo -e "  ${BOLD}--- ${WEBTUNNEL_CONTAINER} ---${NC}"
+        echo -n "  Container running:    "
+        if is_webtunnel_running; then
+            echo -e "${GREEN}OK${NC}"
+        else
+            echo -e "${RED}STOPPED${NC}"
+            all_ok=false
+        fi
+        echo -n "  Tor network:          "
+        _wt_pct=$(controlport_query webtunnel "GETINFO status/bootstrap-phase" | sed -n 's/.*PROGRESS=\([0-9]*\).*/\1/p' | head -1)
+        if [ "$_wt_pct" = "100" ]; then
+            echo -e "${GREEN}OK (fully bootstrapped)${NC}"
+        else
+            [ -n "$_wt_pct" ] && _wt_pct="Bootstrapping (${_wt_pct}%)"
+            echo -e "${YELLOW}${_wt_pct:-No answer from Tor}${NC}"
+            all_ok=false
+        fi
+        echo -n "  Website and tunnel:   "
+        if _wt_problem=$(check_webtunnel_web); then
+            echo -e "${GREEN}OK${NC} (https://${WEBTUNNEL_DOMAIN})"
+        else
+            echo -e "${RED}FAILED${NC} - ${_wt_problem}"
+            all_ok=false
+        fi
+    fi
+
     # MTProxy health
     if [ "$MTPROXY_ENABLED" = "true" ]; then
         local _mtpn="$MTPROXY_CONTAINER"
@@ -4324,6 +5293,7 @@ health_check() {
         echo -e "  ${YELLOW}⚠ Some checks failed. Review issues above.${NC}"
     fi
     echo ""
+    [ "$all_ok" = "true" ]
 }
 
 #═══════════════════════════════════════════════════════════════════════
@@ -4331,58 +5301,175 @@ health_check() {
 #═══════════════════════════════════════════════════════════════════════
 
 get_container_stats() {
-    # Get CPU and RAM usage across all torware containers
-    local names=""
-    for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-        names+=" $(get_container_name $i)"
+    # Get CPU and RAM usage across all torware containers: "12.34% 100.0MiB / 1.00GiB"
+    local names=() i cname
+    for i in $(relay_ids); do
+        names+=("$(get_container_name $i)")
     done
-    if [ "$SNOWFLAKE_ENABLED" = "true" ] && is_snowflake_running; then
-        for _sfi in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
-            local _sfn=$(get_snowflake_name $_sfi)
-            docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${_sfn}$" && names+=" $_sfn"
+    [ "$WEBTUNNEL_ENABLED" = "true" ] && [ "$WEBTUNNEL_WEB" != "own" ] && names+=("$WEBTUNNEL_WEB_CONTAINER")
+    if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
+        for i in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
+            names+=("$(get_snowflake_name $i)")
         done
     fi
-    if [ "$UNBOUNDED_ENABLED" = "true" ] && is_unbounded_running; then
-        names+=" $UNBOUNDED_CONTAINER"
-    fi
-    if [ "$MTPROXY_ENABLED" = "true" ] && is_mtproxy_running; then
-        names+=" $MTPROXY_CONTAINER"
-    fi
-    local all_stats=$(timeout 10 docker stats --no-stream --format "{{.CPUPerc}} {{.MemUsage}}" $names 2>/dev/null)
-    local _nlines=$(echo "$all_stats" | wc -l)
-    if [ -z "$all_stats" ]; then
+    [ "$UNBOUNDED_ENABLED" = "true" ] && names+=("$UNBOUNDED_CONTAINER")
+    [ "$MTPROXY_ENABLED" = "true" ] && names+=("$MTPROXY_CONTAINER")
+
+    # One name that is not running makes "docker stats" fail for all of them
+    local running=()
+    for cname in "${names[@]}"; do
+        container_running "$cname" && running+=("$cname")
+    done
+    # With no names it would report every container on the machine
+    if [ ${#running[@]} -eq 0 ]; then
         echo "0% 0MiB"
-    elif [ "$_nlines" -le 1 ]; then
-        echo "$all_stats"
-    else
-        echo "$all_stats" | awk '{
-            cpu = $1; gsub(/%/, "", cpu); total_cpu += cpu + 0
-            mem = $2; gsub(/[^0-9.]/, "", mem); mem += 0
-            if ($2 ~ /GiB/) mem *= 1024
-            else if ($2 ~ /KiB/) mem /= 1024
-            total_mem += mem
-            if (mem_limit == "") mem_limit = $4
-            found = 1
-        } END {
-            if (!found) { print "0% 0MiB"; exit }
-            if (total_mem >= 1024) mem_display = sprintf("%.2fGiB", total_mem/1024)
-            else mem_display = sprintf("%.1fMiB", total_mem)
-            printf "%.2f%% %s / %s\n", total_cpu, mem_display, mem_limit
-        }'
+        return
     fi
+    timeout 10 docker stats --no-stream --format "{{.CPUPerc}} {{.MemUsage}}" "${running[@]}" 2>/dev/null | awk '
+        function mib(s,   v) {
+            v = s + 0
+            if (s ~ /GiB/) return v * 1024
+            if (s ~ /KiB/) return v / 1024
+            if (s ~ /MiB/) return v
+            return v / 1048576
+        }
+        function show(m) { return m >= 1024 ? sprintf("%.2fGiB", m/1024) : sprintf("%.1fMiB", m) }
+        { cpu += $1; used += mib($2); limit += mib($4) }
+        END { if (NR == 0) print "0% 0MiB"; else printf "%.2f%% %s / %s\n", cpu, show(used), show(limit) }'
 }
 
 #═══════════════════════════════════════════════════════════════════════
 # Live TUI Dashboard (Phase 2)
 #═══════════════════════════════════════════════════════════════════════
 
+# Full-screen views. Ctrl+C only sets a flag, so that the screen is always restored.
+_SCREEN_STOP=0
+screen_open() {
+    _SCREEN_STOP=0
+    _ALT_SCREEN=true
+    trap '_SCREEN_STOP=1' INT TERM
+    tput smcup 2>/dev/null || true
+    echo -ne "\033[?25l\033[?7l" # Hide the cursor, do not wrap long lines
+    clear
+}
+
+screen_close() {
+    echo -ne "\033[?25h\033[?7h"
+    tput rmcup 2>/dev/null || true
+    _ALT_SCREEN=false
+    trap - INT TERM
+}
+
+# Cursor home without clearing (no flicker)
+screen_home() { tput cup 0 0 2>/dev/null || printf "\033[H"; }
+screen_clear_rest() { tput ed 2>/dev/null || printf "\033[J"; }
+
+# Print the frame from stdin. When it is taller than the terminal, first leave out
+# the empty lines, then the title box, and then cut it above the last line.
+screen_fit() {
+    local rows _cols line bare frame=() kept=()
+    read -r rows _cols < <(stty size < /dev/tty 2>/dev/null)
+    [ "${rows:-0}" -gt 0 ] || rows=24
+    mapfile -t frame
+    if [ ${#frame[@]} -gt "$rows" ]; then
+        for line in "${frame[@]}"; do
+            bare="${line//$'\033[K'/}"
+            [ -n "$bare" ] && kept+=("$line")
+        done
+        frame=("${kept[@]}")
+    fi
+    if [ ${#frame[@]} -gt "$rows" ]; then
+        kept=()
+        for line in "${frame[@]}"; do
+            case "$line" in *╔═*|*║*|*╠═*|*╚═*) ;; *) kept+=("$line") ;; esac
+        done
+        frame=("${kept[@]}")
+    fi
+    if [ ${#frame[@]} -gt "$rows" ]; then
+        frame=("${frame[@]:0:rows-1}" "${frame[-1]}")
+    fi
+    [ ${#frame[@]} -gt 0 ] || return 0
+    [ ${#frame[@]} -gt 1 ] && printf '%s\n' "${frame[@]:0:${#frame[@]}-1}"
+    printf '%s' "${frame[-1]}"
+}
+
+# Wait for a key. Returns 0 if the view should close, 1 if it should refresh.
+screen_wait() {
+    local left="$1" rc
+    while [ "$left" -gt 0 ]; do
+        [ "$_SCREEN_STOP" -eq 0 ] || return 0
+        read -t 1 -n 1 -s < /dev/tty 2>/dev/null
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            # Swallow the rest of an arrow or function key
+            while read -t 0.05 -n 1 -s < /dev/tty 2>/dev/null; do :; done
+            return 0
+        fi
+        # Above 128 is a timeout; anything else means there is no terminal any more
+        [ "$rc" -gt 128 ] || return 0
+        left=$((left - 1))
+    done
+    [ "$_SCREEN_STOP" -ne 0 ]
+}
+
+# "running bytes_in bytes_out circuits connections uptime_seconds" of one relay
+get_relay_sample() {
+    local cname=$(get_container_name $1) result rb wb
+    container_running "$cname" || { echo "0 0 0 0 0 0"; return; }
+    result=$(controlport_query "$(get_container_controlport $1)" \
+        "GETINFO traffic/read" \
+        "GETINFO traffic/written" \
+        "GETINFO circuit-status" \
+        "GETINFO orconn-status" 2>/dev/null)
+    rb=$(echo "$result" | parse_traffic_read)
+    wb=$(echo "$result" | parse_traffic_written)
+    echo "1 ${rb:-0} ${wb:-0} $(echo "$result" | count_circuits) $(echo "$result" | count_connections) $(get_container_uptime_secs "$cname")"
+}
+
+# Clients (bridges) or connections (relays) by country now: "count|country", most first
+get_live_countries() {
+    local snap_file="$STATS_DIR/tracker_snapshot" i entry cc cn age
+    if [ -s "$snap_file" ]; then
+        age=$(( $(date +%s) - $(stat -c %Y "$snap_file" 2>/dev/null || stat -f %m "$snap_file" 2>/dev/null || echo 0) ))
+    fi
+    {
+        if [ -s "$snap_file" ] && [ "$age" -lt 120 ]; then
+            awk -F'|' '$2 != "" {print int($3) "|" $2}' "$snap_file" 2>/dev/null
+        else
+            # The tracker is not running: ask Tor directly
+            for i in $(relay_ids); do
+                if [ "$(get_container_relay_type $i)" = "bridge" ]; then
+                    for entry in $(get_tor_clients_seen $i | tr ',' ' '); do
+                        cc="${entry%%=*}"; cn="${entry#*=}"
+                        [[ "$cn" =~ ^[0-9]+$ ]] && echo "${cn}|$(country_code_to_name "$cc")"
+                    done
+                else
+                    get_relay_peer_countries $i | sed 's/^/1|/'
+                fi
+            done
+        fi
+    } | awk -F'|' '{c[$2]+=$1} END{for(co in c) print c[co] "|" co}' | sort -t'|' -k1 -nr
+}
+
+# A bar of $1 blocks, padded to $2 columns (printf %-Ns counts bytes, not columns)
+bar() {
+    local i out=""
+    for ((i=0; i<$2; i++)); do [ "$i" -lt "$1" ] && out+="█" || out+=" "; done
+    echo "$out"
+}
+
 print_dashboard_header() {
     local EL="\033[K"
     local bar="═══════════════════════════════════════════════════════════════════"
     echo -e "${CYAN}╔${bar}╗${NC}${EL}"
     # 🧅 emoji = 2 display cols but 1 char, so printf sees 4 cols for "  🧅 " but display is 5; use %-62s
-    printf "${CYAN}║${NC}  🧅 ${BOLD}%-62s${NC}${CYAN}║${NC}${EL}\n" "TORWARE v${VERSION}       TORWARE LIVE STATISTICS"
+    printf "${CYAN}║${NC}  🧅 ${BOLD}%-62s${NC}${CYAN}║${NC}${EL}\n" "TORWARE v${VERSION}  |  LIVE STATISTICS"
     echo -e "${CYAN}╠${bar}╣${NC}${EL}"
+    if [ "${CONTAINER_COUNT:-1}" -eq 0 ]; then
+        echo -e "${CYAN}║${NC}  Mode: ${GREEN}$(printf '%-59s' "$(no_relay_text)")${NC}${CYAN}║${NC}${EL}"
+        echo -e "${CYAN}╚${bar}╝${NC}${EL}"
+        return
+    fi
     # Detect mixed relay types for dashboard header
     local _dh_type="${RELAY_TYPE}"
     for _dhi in $(seq 1 ${CONTAINER_COUNT:-1}); do
@@ -4405,409 +5492,190 @@ print_dashboard_header() {
 }
 
 show_dashboard() {
-    load_settings
-    local stop_dashboard=0
-    local _dash_pid=$$
-    # Pre-seed CPU state file so first iteration has a valid delta
-    local _cpu_seed="${TMPDIR:-/tmp}/torware_cpu_state_$$"
-    if [ -f /proc/stat ] && [ ! -f "$_cpu_seed" ]; then
-        read -r _cpu user nice system idle iowait irq softirq steal guest < /proc/stat 2>/dev/null
-        echo "$(( user + nice + system + idle + iowait + irq + softirq + steal )) $(( user + nice + system + irq + softirq + steal ))" > "$_cpu_seed" 2>/dev/null
+    load_settings || return 1
+    local EL="\033[K"
+    local count=${CONTAINER_COUNT:-1}
+    local num_cores=$(get_cpu_cores)
+    [ "${num_cores:-0}" -ge 1 ] 2>/dev/null || num_cores=1
+    local i _cpu user nice system idle iowait irq softirq steal _rest
+    local cpu_total_prev=0 cpu_work_prev=0
+    if [ -r /proc/stat ]; then
+        read -r _cpu user nice system idle iowait irq softirq steal _rest < /proc/stat
+        cpu_total_prev=$((user + nice + system + idle + iowait + irq + softirq + steal))
+        cpu_work_prev=$((user + nice + system + irq + softirq + steal))
     fi
-    _dashboard_cleanup() {
-        echo -ne "\033[?25h"
-        tput rmcup 2>/dev/null || true
-        rm -rf "/tmp/.tor_dash.${_dash_pid}."* 2>/dev/null
-    }
-    trap '_dashboard_cleanup; stop_dashboard=1' INT TERM
-    trap '_dashboard_cleanup' RETURN
 
-    # Alternate screen buffer
-    tput smcup 2>/dev/null || true
-    echo -ne "\033[?25l" # Hide cursor
-    clear
-
-    while [ $stop_dashboard -eq 0 ]; do
-        # Cursor home (no clear = no flicker)
-        if ! tput cup 0 0 2>/dev/null; then
-            printf "\033[H"
-        fi
-
-        local EL="\033[K"
-        local count=${CONTAINER_COUNT:-1}
-
-        print_dashboard_header
-
-        echo -e "${EL}"
-
-        # Collect stats from all containers in parallel
-        local _tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/.tor_dash.${_dash_pid}.XXXXXX")
-
-        # Cache docker ps once per cycle
-        local _running_containers
-        _running_containers=$(docker ps --format '{{.Names}}' 2>/dev/null)
-        echo "$_running_containers" > "$_tmpdir/ps_cache"
-
-        # ControlPort queries in parallel per container
-        # Note: subshells inherit env (including TELEGRAM_BOT_TOKEN) but only write to temp files
+    screen_open
+    while [ "$_SCREEN_STOP" -eq 0 ]; do
+        # Collect everything in parallel first, so that the screen is drawn in one go
+        local _tmpdir
+        _tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/.tor_dash.$$.XXXXXX") || break
         for i in $(seq 1 $count); do
-            (
-                local cname=$(get_container_name $i)
-                local port=$(get_container_controlport $i)
-                local running=0
-
-                if echo "$_running_containers" | grep -q "^${cname}$"; then
-                    running=1
-
-                    # Uptime
-                    local started_at
-                    started_at=$(docker inspect --format '{{.State.StartedAt}}' "$cname" 2>/dev/null)
-                    local start_epoch=0
-                    if [ -n "$started_at" ]; then
-                        start_epoch=$(date -d "$started_at" +%s 2>/dev/null || date -jf "%Y-%m-%dT%H:%M:%S" "${started_at%%.*}" +%s 2>/dev/null || echo "0")
-                    fi
-
-                    # Traffic via ControlPort
-                    local result
-                    result=$(controlport_query "$port" \
-                        "GETINFO traffic/read" \
-                        "GETINFO traffic/written" \
-                        "GETINFO circuit-status" \
-                        "GETINFO orconn-status" 2>/dev/null)
-
-                    local rb=$(echo "$result" | sed -n 's/.*traffic\/read=\([0-9]*\).*/\1/p' | head -1 2>/dev/null || echo "0")
-                    local wb=$(echo "$result" | sed -n 's/.*traffic\/written=\([0-9]*\).*/\1/p' | head -1 2>/dev/null || echo "0")
-                    local circuits=$(echo "$result" | grep -cE '^[0-9]+ (BUILT|EXTENDED|LAUNCHED)' 2>/dev/null || echo "0")
-                    local conns=$(echo "$result" | grep -c '\$' 2>/dev/null || echo "0")
-                    rb=${rb//[^0-9]/}; rb=${rb:-0}
-                    wb=${wb//[^0-9]/}; wb=${wb:-0}
-                    circuits=${circuits//[^0-9]/}; circuits=${circuits:-0}
-                    conns=${conns//[^0-9]/}; conns=${conns:-0}
-
-                    echo "$running $rb $wb $circuits $conns $start_epoch" > "$_tmpdir/c_${i}"
-                else
-                    echo "0 0 0 0 0 0" > "$_tmpdir/c_${i}"
-                fi
-            ) &
+            ( get_relay_sample $i > "$_tmpdir/c_${i}" ) 2>/dev/null &
+            if [ "${DATA_CAP_GB:-0}" -gt 0 ]; then
+                ( controlport_query "$(get_container_controlport $i)" \
+                    "GETINFO accounting/bytes" \
+                    "GETINFO accounting/interval-end" > "$_tmpdir/acct_${i}" ) 2>/dev/null &
+            fi
         done
-
-        # System stats + proxy stats in parallel
-        ( get_container_stats > "$_tmpdir/cstats" ) &
-        ( get_net_speed > "$_tmpdir/net" ) &
-        if [ "$SNOWFLAKE_ENABLED" = "true" ] && echo "$_running_containers" | grep -q "^snowflake-proxy$"; then
-            ( get_snowflake_stats > "$_tmpdir/sf_stats" ) 2>/dev/null &
+        ( get_live_countries > "$_tmpdir/countries" ) 2>/dev/null &
+        ( get_container_stats > "$_tmpdir/cstats" ) 2>/dev/null &
+        ( get_net_speed > "$_tmpdir/net" ) 2>/dev/null &
+        if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
+            ( n=$(count_snowflake_running); [ "$n" -gt 0 ] && echo "$n $(get_snowflake_stats)" > "$_tmpdir/sf_stats" ) 2>/dev/null &
             ( get_snowflake_country_stats > "$_tmpdir/sf_countries" ) 2>/dev/null &
         fi
-        if [ "$UNBOUNDED_ENABLED" = "true" ] && echo "$_running_containers" | grep -q "^${UNBOUNDED_CONTAINER}$"; then
-            ( get_unbounded_stats > "$_tmpdir/ub_stats" ) 2>/dev/null &
+        if [ "$UNBOUNDED_ENABLED" = "true" ]; then
+            ( is_unbounded_running && get_unbounded_stats > "$_tmpdir/ub_stats" ) 2>/dev/null &
         fi
-        if [ "$MTPROXY_ENABLED" = "true" ] && echo "$_running_containers" | grep -q "^${MTPROXY_CONTAINER}$"; then
-            ( get_mtproxy_stats > "$_tmpdir/mtp_stats" ) 2>/dev/null &
+        if [ "$MTPROXY_ENABLED" = "true" ]; then
+            ( is_mtproxy_running && get_mtproxy_stats > "$_tmpdir/mtp_stats" ) 2>/dev/null &
         fi
-        if [ "${DATA_CAP_GB}" -gt 0 ] 2>/dev/null; then
-            ( controlport_query "$(get_container_controlport 1)" \
-                "GETINFO accounting/bytes" \
-                "GETINFO accounting/bytes-left" \
-                "GETINFO accounting/interval-end" > "$_tmpdir/acct" ) 2>/dev/null &
+        if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+            ( get_relay_sample webtunnel > "$_tmpdir/wt" ) 2>/dev/null &
         fi
         wait
+        [ "$_SCREEN_STOP" -eq 0 ] || { rm -rf "$_tmpdir"; break; }
 
         # Aggregate
-        local total_read=0 total_written=0 total_circuits=0 total_conns=0 running=0
-        local earliest_start=0
-
+        local total_read=0 total_written=0 total_circuits=0 total_conns=0 running=0 uptime=0
+        local c_run c_rb c_wb c_circ c_conn c_up
         for i in $(seq 1 $count); do
-            if [ -f "$_tmpdir/c_${i}" ]; then
-                read -r c_run c_rb c_wb c_circ c_conn c_start < "$_tmpdir/c_${i}"
-                c_run=${c_run:-0}; c_rb=${c_rb:-0}; c_wb=${c_wb:-0}; c_circ=${c_circ:-0}; c_conn=${c_conn:-0}; c_start=${c_start:-0}
-                if [ "$c_run" = "1" ]; then
-                    running=$((running + 1))
-                    total_read=$((total_read + c_rb))
-                    total_written=$((total_written + c_wb))
-                    total_circuits=$((total_circuits + c_circ))
-                    total_conns=$((total_conns + c_conn))
-                    if [ "$earliest_start" -eq 0 ] || { [ "$c_start" -gt 0 ] && [ "$c_start" -lt "$earliest_start" ]; }; then
-                        earliest_start=$c_start
-                    fi
-                fi
-            fi
+            read -r c_run c_rb c_wb c_circ c_conn c_up < "$_tmpdir/c_${i}" || continue
+            [ "$c_run" = "1" ] || continue
+            running=$((running + 1))
+            total_read=$((total_read + c_rb))
+            total_written=$((total_written + c_wb))
+            total_circuits=$((total_circuits + c_circ))
+            total_conns=$((total_conns + c_conn))
+            [ "$c_up" -gt "$uptime" ] && uptime=$c_up
         done
+        local sf_run=0 sf_conns=0 sf_in=0 sf_out=0 mtp_in=0 mtp_out=0 ub_live=0 ub_total=0 proxies=0
+        if [ -s "$_tmpdir/sf_stats" ]; then
+            read -r sf_run sf_conns sf_in sf_out < "$_tmpdir/sf_stats"
+            proxies=$((proxies + 1))
+        fi
+        [ -s "$_tmpdir/ub_stats" ] && read -r ub_live ub_total < "$_tmpdir/ub_stats" && proxies=$((proxies + 1))
+        [ -s "$_tmpdir/mtp_stats" ] && read -r mtp_in mtp_out < "$_tmpdir/mtp_stats" && proxies=$((proxies + 1))
+        local wt_run=0 wt_in=0 wt_out=0 wt_circ=0 wt_conn=0 wt_up=0
+        [ -s "$_tmpdir/wt" ] && read -r wt_run wt_in wt_out wt_circ wt_conn wt_up < "$_tmpdir/wt" && proxies=$((proxies + wt_run))
+        # Unbounded does not report traffic
+        total_read=$((total_read + sf_in + mtp_in + wt_in))
+        total_written=$((total_written + sf_out + mtp_out + wt_out))
 
-        # Include snowflake in totals (from parallel-fetched cache)
-        local _cached_sf_stats=""
-        if [ -f "$_tmpdir/sf_stats" ]; then
-            _cached_sf_stats=$(cat "$_tmpdir/sf_stats")
-            local _sf_in=$(echo "$_cached_sf_stats" | awk '{print $2}'); _sf_in=${_sf_in:-0}
-            local _sf_out=$(echo "$_cached_sf_stats" | awk '{print $3}'); _sf_out=${_sf_out:-0}
-            total_read=$((total_read + _sf_in))
-            total_written=$((total_written + _sf_out))
+        # Our CPU is reported per core (400% on 4 cores); show the share of the machine
+        local app_cpu="" app_ram="" app_cpu_display="0%"
+        read -r app_cpu app_ram < "$_tmpdir/cstats"
+        app_cpu="${app_cpu%\%}"
+        if [[ "$app_cpu" =~ ^[0-9.]+$ ]]; then
+            app_cpu_display=$(awk -v cpu="$app_cpu" -v cores="$num_cores" 'BEGIN {printf "%.2f%%", cpu / cores}')
+            [ "$num_cores" -gt 1 ] && app_cpu_display+=" (${app_cpu}% vCPU)"
         fi
 
-        local uptime_str="N/A"
-        if [ "$earliest_start" -gt 0 ]; then
-            uptime_str=$(format_duration $(($(date +%s) - earliest_start)))
+        # System CPU/RAM (quick /proc read)
+        local sys_cpu="N/A" sys_ram="N/A" cpu_total cpu_work
+        if [ -r /proc/stat ]; then
+            read -r _cpu user nice system idle iowait irq softirq steal _rest < /proc/stat
+            cpu_total=$((user + nice + system + idle + iowait + irq + softirq + steal))
+            cpu_work=$((user + nice + system + irq + softirq + steal))
+            [ "$cpu_total" -gt "$cpu_total_prev" ] && sys_cpu=$(awk -v w="$((cpu_work - cpu_work_prev))" -v t="$((cpu_total - cpu_total_prev))" 'BEGIN { printf "%.1f%%", w * 100 / t }')
+            cpu_total_prev=$cpu_total
+            cpu_work_prev=$cpu_work
         fi
-
-        # Resource stats
-        local stats=$(cat "$_tmpdir/cstats" 2>/dev/null)
-        local net_speed=$(cat "$_tmpdir/net" 2>/dev/null)
-
-        # Normalize App CPU
-        local raw_app_cpu=$(echo "$stats" | awk '{print $1}' | tr -d '%')
-        local num_cores=$(get_cpu_cores)
-        # Ensure num_cores is at least 1 to prevent division by zero
-        [ "${num_cores:-0}" -lt 1 ] 2>/dev/null && num_cores=1
-        local app_cpu_display="0%"
-        if [[ "$raw_app_cpu" =~ ^[0-9.]+$ ]]; then
-            app_cpu_display=$(awk -v cpu="$raw_app_cpu" -v cores="$num_cores" 'BEGIN {printf "%.2f%%", (cores > 0) ? cpu / cores : 0}')
-            if [ "$num_cores" -gt 1 ]; then
-                app_cpu_display="${app_cpu_display} (${raw_app_cpu}% vCPU)"
-            fi
-        fi
-        local app_ram=$(echo "$stats" | awk '{print $2, $3, $4}')
-
-        # System CPU/RAM inline (quick /proc read)
-        local sys_cpu="N/A" sys_ram_used="N/A" sys_ram_total="N/A"
-        local cpu_tmp="${TMPDIR:-/tmp}/torware_cpu_state_$$"
-        if [ -f /proc/stat ]; then
-            read -r _cpu user nice system idle iowait irq softirq steal guest < /proc/stat
-            local total_curr=$((user + nice + system + idle + iowait + irq + softirq + steal))
-            local work_curr=$((user + nice + system + irq + softirq + steal))
-            if [ -f "$cpu_tmp" ]; then
-                read -r total_prev work_prev < "$cpu_tmp"
-                local dt=$((total_curr - total_prev))
-                local dw=$((work_curr - work_prev))
-                if [ "$dt" -gt 0 ]; then
-                    sys_cpu=$(awk -v w="$dw" -v t="$dt" 'BEGIN { printf "%.1f%%", w * 100 / t }')
-                fi
-            fi
-            echo "$total_curr $work_curr" > "$cpu_tmp"
-        fi
-        if command -v free &>/dev/null; then
-            local free_out=$(free -m 2>/dev/null)
-            sys_ram_used=$(echo "$free_out" | awk '/^Mem:/{if ($3>=1024) printf "%.1fGiB",$3/1024; else printf "%.0fMiB",$3}')
-            sys_ram_total=$(echo "$free_out" | awk '/^Mem:/{if ($2>=1024) printf "%.1fGiB",$2/1024; else printf "%.0fMiB",$2}')
-        fi
-
-        local rx_mbps=$(echo "$net_speed" | awk '{print $1}')
-        local tx_mbps=$(echo "$net_speed" | awk '{print $2}')
+        [ -r /proc/meminfo ] && sys_ram=$(awk '
+            function show(k) { return k >= 1048576 ? sprintf("%.1fGiB", k/1048576) : sprintf("%.0fMiB", k/1024) }
+            /^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {print show(t-a) " / " show(t)}' /proc/meminfo)
+        local rx_mbps="" tx_mbps=""
+        read -r rx_mbps tx_mbps < "$_tmpdir/net"
 
         # ── Display ──
+        screen_home
+        {
+        print_dashboard_header
+        echo -e "${EL}"
+
         if [ "$running" -gt 0 ]; then
-            echo -e "${BOLD}Status:${NC} ${GREEN}Running${NC} (${uptime_str})${EL}"
+            echo -e "${BOLD}Status:${NC} ${GREEN}Running${NC} ($(format_duration $uptime))${EL}"
             echo -e "  Containers: ${GREEN}${running}${NC}/${count}    Circuits: ${GREEN}${total_circuits}${NC}    Connections: ${GREEN}${total_conns}${NC}${EL}"
-
-            # Include unbounded in totals (from parallel-fetched cache)
-            local _cached_ub_stats=""
-            if [ -f "$_tmpdir/ub_stats" ]; then
-                _cached_ub_stats=$(cat "$_tmpdir/ub_stats")
-                local _ub_in=$(echo "$_cached_ub_stats" | awk '{print $2}'); _ub_in=${_ub_in:-0}
-                local _ub_out=$(echo "$_cached_ub_stats" | awk '{print $3}'); _ub_out=${_ub_out:-0}
-                total_read=$((total_read + _ub_in))
-                total_written=$((total_written + _ub_out))
-            fi
-
-            # Include MTProxy in totals (from parallel-fetched cache)
-            local _cached_mtp_stats=""
-            if [ -f "$_tmpdir/mtp_stats" ]; then
-                _cached_mtp_stats=$(cat "$_tmpdir/mtp_stats")
-                local _mtp_in=$(echo "$_cached_mtp_stats" | awk '{print $1}'); _mtp_in=${_mtp_in:-0}
-                local _mtp_out=$(echo "$_cached_mtp_stats" | awk '{print $2}'); _mtp_out=${_mtp_out:-0}
-                total_read=$((total_read + _mtp_in))
-                total_written=$((total_written + _mtp_out))
-            fi
-
-            echo -e "${EL}"
-            echo -e "${CYAN}═══ Traffic (total) ═══${NC}${EL}"
-            echo -e "  Downloaded:   ${CYAN}$(format_bytes $total_read)${NC}${EL}"
-            echo -e "  Uploaded:     ${CYAN}$(format_bytes $total_written)${NC}${EL}"
-
-            echo -e "${EL}"
-            echo -e "${CYAN}═══ Resource Usage ═══${NC}${EL}"
-            local _acpu=$(printf '%-24s' "$app_cpu_display")
-            local _aram=$(printf '%-20s' "$app_ram")
-            echo -e "  App:     CPU: ${YELLOW}${_acpu}${NC}| RAM: ${YELLOW}${_aram}${NC}${EL}"
-            local _scpu=$(printf '%-24s' "$sys_cpu")
-            local _sram=$(printf '%-20s' "$sys_ram_used / $sys_ram_total")
-            echo -e "  System:  CPU: ${YELLOW}${_scpu}${NC}| RAM: ${YELLOW}${_sram}${NC}${EL}"
-            local _rx=$(printf '%-10s' "$rx_mbps")
-            local _tx=$(printf '%-10s' "$tx_mbps")
-            echo -e "  Total:   Net: ${YELLOW}↓ ${_rx}Mbps  ↑ ${_tx}Mbps${NC}${EL}"
-
-            # Data cap from Tor accounting (from parallel-fetched cache)
-            if [ "${DATA_CAP_GB}" -gt 0 ] 2>/dev/null; then
-                echo -e "${EL}"
-                echo -e "${CYAN}═══ DATA CAP ═══${NC}${EL}"
-                local acct_result
-                acct_result=$(cat "$_tmpdir/acct" 2>/dev/null)
-                local acct_bytes=$(echo "$acct_result" | sed -n 's/.*accounting\/bytes=\([^\r]*\)/\1/p' | head -1 2>/dev/null)
-                local acct_left=$(echo "$acct_result" | sed -n 's/.*accounting\/bytes-left=\([^\r]*\)/\1/p' | head -1 2>/dev/null)
-                local acct_end=$(echo "$acct_result" | sed -n 's/.*accounting\/interval-end=\([^\r]*\)/\1/p' | head -1 2>/dev/null)
-                if [ -n "$acct_bytes" ]; then
-                    local acct_read=$(echo "$acct_bytes" | awk '{print $1}')
-                    local acct_write=$(echo "$acct_bytes" | awk '{print $2}')
-                    local acct_total=$((acct_read + acct_write))
-                    echo -e "  Used: ${YELLOW}$(format_bytes $acct_total)${NC} / ${GREEN}${DATA_CAP_GB} GB${NC}${EL}"
-                    [ -n "$acct_end" ] && echo -e "  Resets: ${DIM}${acct_end}${NC}${EL}"
-                fi
-            fi
-
-            # Country breakdown — try tracker snapshot, fallback to CLIENTS_SEEN for bridges
-            local snap_file="$STATS_DIR/tracker_snapshot"
-            local data_file="$STATS_DIR/cumulative_data"
-
-            # If no tracker data, try querying CLIENTS_SEEN directly for bridges
-            if [ ! -s "$snap_file" ]; then
-                local _any_bridge_running=false
-                for _bi in $(seq 1 $count); do
-                    [ "$(get_container_relay_type $_bi)" = "bridge" ] && _any_bridge_running=true && break
-                done
-                if [ "$_any_bridge_running" = "true" ]; then
-                    local cs_data=$(get_tor_clients_seen 1)
-                    if [ -n "$cs_data" ]; then
-                        # Write a temporary snap file from CLIENTS_SEEN
-                        local _tmp_snap=""
-                        IFS=',' read -ra _cs_entries <<< "$cs_data"
-                        for _cse in "${_cs_entries[@]}"; do
-                            local _cc=$(echo "$_cse" | cut -d= -f1)
-                            local _cn=$(echo "$_cse" | cut -d= -f2)
-                            [ -z "$_cc" ] || [ -z "$_cn" ] && continue
-                            local _country
-                            _country=$(country_code_to_name "$_cc")
-                            _tmp_snap+="UP|${_country}|${_cn}|bridge\n"
-                        done
-                        [ -n "$_tmp_snap" ] && printf '%b' "$_tmp_snap" > "$snap_file"
-                    fi
-                fi
-            fi
-
-            if [ -s "$snap_file" ] || [ -s "$data_file" ]; then
-                echo -e "${EL}"
-
-                # Left: Active Circuits by Country
-                local left_lines=()
-                if [ -s "$snap_file" ] && [ "$total_circuits" -gt 0 ]; then
-                    local snap_data
-                    snap_data=$(awk -F'|' '{c[$2]+=$3} END{for(co in c) if(co!="") print c[co]"|"co}' "$snap_file" 2>/dev/null | sort -t'|' -k1 -nr | head -5)
-                    local snap_total=0
-                    if [ -n "$snap_data" ]; then
-                        while IFS='|' read -r cnt co; do
-                            snap_total=$((snap_total + cnt))
-                        done <<< "$snap_data"
-                    fi
-                    [ "$snap_total" -eq 0 ] && snap_total=1
-                    if [ -n "$snap_data" ]; then
-                        while IFS='|' read -r cnt country; do
-                            [ -z "$country" ] && continue
-                            local pct=$((cnt * 100 / snap_total))
-                            [ "$pct" -gt 100 ] && pct=100
-                            local bl=$((pct / 20)); [ "$bl" -lt 1 ] && bl=1; [ "$bl" -gt 5 ] && bl=5
-                            local bf=""; local bp=""; for ((bi=0; bi<bl; bi++)); do bf+="█"; done; for ((bi=bl; bi<5; bi++)); do bp+=" "; done
-                            left_lines+=("$(printf "%-11.11s %3d%% \033[32m%s%s\033[0m %5s" "$country" "$pct" "$bf" "$bp" "$(format_number $cnt)")")
-                        done <<< "$snap_data"
-                    fi
-                fi
-
-                # Right: Top 5 Upload (cumulative)
-                local right_lines=()
-                if [ -s "$data_file" ]; then
-                    local all_upload
-                    all_upload=$(awk -F'|' '{if($1!="" && $3+0>0) print $3"|"$1}' "$data_file" 2>/dev/null | sort -t'|' -k1 -nr)
-                    local top5_upload=$(echo "$all_upload" | head -5)
-                    local total_upload=0
-                    if [ -n "$all_upload" ]; then
-                        while IFS='|' read -r bytes co; do
-                            bytes=$(printf '%.0f' "${bytes:-0}" 2>/dev/null) || bytes=0
-                            total_upload=$((total_upload + bytes))
-                        done <<< "$all_upload"
-                    fi
-                    [ "$total_upload" -eq 0 ] && total_upload=1
-                    if [ -n "$top5_upload" ]; then
-                        while IFS='|' read -r bytes country; do
-                            [ -z "$country" ] && continue
-                            bytes=$(printf '%.0f' "${bytes:-0}" 2>/dev/null) || bytes=0
-                            local pct=$((bytes * 100 / total_upload))
-                            local bl=$((pct / 20)); [ "$bl" -lt 1 ] && bl=1; [ "$bl" -gt 5 ] && bl=5
-                            local bf=""; local bp=""; for ((bi=0; bi<bl; bi++)); do bf+="█"; done; for ((bi=bl; bi<5; bi++)); do bp+=" "; done
-                            local fmt_bytes=$(format_bytes $bytes)
-                            right_lines+=("$(printf "%-11.11s %3d%% \033[35m%s%s\033[0m %9s" "$country" "$pct" "$bf" "$bp" "$fmt_bytes")")
-                        done <<< "$top5_upload"
-                    fi
-                fi
-
-                # Print side by side
-                if [ ${#left_lines[@]} -gt 0 ] || [ ${#right_lines[@]} -gt 0 ]; then
-                    # Use "CLIENTS" for bridges, "CIRCUITS" for relays
-                    local _country_label="CIRCUITS BY COUNTRY"
-                    local _any_b=false
-                    for _li in $(seq 1 $count); do [ "$(get_container_relay_type $_li)" = "bridge" ] && _any_b=true; done
-                    [ "$_any_b" = "true" ] && _country_label="CLIENTS BY COUNTRY"
-                    printf "  ${GREEN}${BOLD}%-30s${NC} ${YELLOW}${BOLD}%s${NC}${EL}\n" "$_country_label" "TOP 5 UPLOAD (cumulative)"
-                    local max_rows=${#left_lines[@]}
-                    [ ${#right_lines[@]} -gt $max_rows ] && max_rows=${#right_lines[@]}
-                    for ((ri=0; ri<max_rows; ri++)); do
-                        local lc="${left_lines[$ri]:-}"
-                        local rc="${right_lines[$ri]:-}"
-                        if [ -n "$lc" ] && [ -n "$rc" ]; then
-                            printf "  "
-                            echo -ne "$lc"
-                            printf "   "
-                            echo -e "$rc${EL}"
-                        elif [ -n "$lc" ]; then
-                            printf "  "
-                            echo -e "$lc${EL}"
-                        elif [ -n "$rc" ]; then
-                            printf "  %-30s " ""
-                            echo -e "$rc${EL}"
-                        fi
-                    done
-                fi
-            fi
-
-            echo -e "${EL}"
-        elif [ "$SNOWFLAKE_ENABLED" = "true" ] && [ -f "$_tmpdir/sf_stats" ]; then
-            # Snowflake-only mode (no relay containers)
-            local _sf_only_t="$_cached_sf_stats"
-            local _sf_only_in=$(echo "$_sf_only_t" | awk '{print $2}')
-            local _sf_only_out=$(echo "$_sf_only_t" | awk '{print $3}')
-            echo -e "${BOLD}Status:${NC} ${GREEN}Running (Snowflake only)${NC}${EL}"
-            echo -e "${EL}"
-            echo -e "${CYAN}═══ Traffic (total) ═══${NC}${EL}"
-            echo -e "  Downloaded:   ${CYAN}$(format_bytes ${_sf_only_in:-0})${NC}${EL}"
-            echo -e "  Uploaded:     ${CYAN}$(format_bytes ${_sf_only_out:-0})${NC}${EL}"
-            echo -e "${EL}"
+        elif [ "$count" -eq 0 ] && [ "$proxies" -gt 0 ]; then
+            echo -e "${BOLD}Status:${NC} ${GREEN}Running${NC}$([ "$wt_run" = "1" ] || echo " (proxies only)")${EL}"
+        elif [ "$proxies" -gt 0 ]; then
+            echo -e "${BOLD}Status:${NC} ${RED}Relays stopped${NC}, proxies running${EL}"
         else
             echo -e "${BOLD}Status:${NC} ${RED}Stopped${NC}${EL}"
-            echo -e "  All container(s) are stopped.${EL}"
+            echo -e "  All container(s) are stopped. Start them with: torware start${EL}"
+        fi
+        echo -e "${EL}"
+
+        if [ "$running" -gt 0 ] || [ "$proxies" -gt 0 ]; then
+            echo -e "${CYAN}═══ Traffic (since start) ═══${NC}${EL}"
+            echo -e "  Downloaded:   ${CYAN}$(format_bytes $total_read)${NC}${EL}"
+            echo -e "  Uploaded:     ${CYAN}$(format_bytes $total_written)${NC}${EL}"
+            echo -e "${EL}"
+            echo -e "${CYAN}═══ Resource Usage ═══${NC}${EL}"
+            echo -e "  App:     CPU: ${YELLOW}$(printf '%-24s' "$app_cpu_display")${NC}| RAM: ${YELLOW}${app_ram:-N/A}${NC}${EL}"
+            echo -e "  System:  CPU: ${YELLOW}$(printf '%-24s' "$sys_cpu")${NC}| RAM: ${YELLOW}${sys_ram}${NC}${EL}"
+            echo -e "  Total:   Net: ${YELLOW}↓ $(printf '%-10s' "${rx_mbps:-0.00}")Mbps  ↑ ${tx_mbps:-0.00} Mbps${NC}${EL}"
             echo -e "${EL}"
         fi
 
-        # Snowflake stats (from parallel-fetched cache)
-        if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
-            local _sf_label="Snowflake Proxy (WebRTC)"
-            [ "${SNOWFLAKE_COUNT:-1}" -gt 1 ] && _sf_label="Snowflake Proxy (WebRTC) x${SNOWFLAKE_COUNT}"
-            echo -e "${CYAN}═══ ${_sf_label} ═══${NC}${EL}"
-            if [ -f "$_tmpdir/sf_stats" ]; then
-                local sf_stats="$_cached_sf_stats"
-                local sf_conns=$(echo "$sf_stats" | awk '{print $1}')
-                local sf_in=$(echo "$sf_stats" | awk '{print $2}')
-                local sf_out=$(echo "$sf_stats" | awk '{print $3}')
-                echo -e "  Status: ${GREEN}Running${NC}  Connections: ${GREEN}${sf_conns:-0}${NC}  Traffic: ↓ $(format_bytes ${sf_in:-0})  ↑ $(format_bytes ${sf_out:-0})${EL}"
+        # Data cap from Tor accounting. The cap applies to each relay separately.
+        if [ "${DATA_CAP_GB:-0}" -gt 0 ] && [ "$running" -gt 0 ]; then
+            local acct_used acct_end cap_text="${DATA_CAP_GB} GB"
+            [ "$count" -gt 1 ] && cap_text="$((DATA_CAP_GB * count)) GB (${DATA_CAP_GB} GB per relay)"
+            acct_used=$(cat "$_tmpdir"/acct_* 2>/dev/null | sed -n 's/.*accounting\/bytes=\([0-9]* [0-9]*\).*/\1/p' | awk '{s+=$1+$2} END {printf "%.0f", s}')
+            acct_end=$(cat "$_tmpdir"/acct_* 2>/dev/null | sed -n 's/.*accounting\/interval-end=\([-0-9: ]*\).*/\1/p' | head -1)
+            echo -e "${CYAN}═══ Data Cap ═══${NC}${EL}"
+            echo -e "  Used: ${YELLOW}$(format_bytes ${acct_used:-0})${NC} / ${GREEN}${cap_text}${NC}${acct_end:+   Resets: ${DIM}${acct_end} UTC${NC}}${EL}"
+            echo -e "${EL}"
+        fi
 
-                # Snowflake country breakdown (top 5)
-                local sf_countries=$(cat "$_tmpdir/sf_countries" 2>/dev/null | head -5)
-                if [ -n "$sf_countries" ]; then
-                    local sf_total=0
-                    while IFS='|' read -r cnt co; do
-                        sf_total=$((sf_total + cnt))
-                    done <<< "$sf_countries"
-                    [ "$sf_total" -eq 0 ] && sf_total=1
+        # Country breakdown
+        local left_lines=() right_lines=() cnt country bytes sum pct ri
+        if [ "$((running + wt_run))" -gt 0 ]; then
+            sum=$(awk -F'|' '{s+=$1} END {printf "%.0f", s}' "$_tmpdir/countries" 2>/dev/null)
+            if [ "${sum:-0}" -gt 0 ]; then
+                while IFS='|' read -r cnt country; do
+                    pct=$((cnt * 100 / sum))
+                    left_lines+=("$(printf "%-11.11s %3d%% ${GREEN}%s${NC} %5s" "$country" "$pct" "$(bar $((pct / 20 > 0 ? pct / 20 : 1)) 5)" "$(format_number $cnt)")")
+                done < <(head -5 "$_tmpdir/countries")
+            fi
+        fi
+        # Cumulative upload, from the tracker
+        if [ -s "$STATS_DIR/cumulative_data" ]; then
+            sum=$(awk -F'|' '{s+=$3} END {printf "%.0f", s}' "$STATS_DIR/cumulative_data" 2>/dev/null)
+            if [ "${sum:-0}" -gt 0 ]; then
+                while IFS='|' read -r bytes country; do
+                    pct=$((bytes * 100 / sum))
+                    right_lines+=("$(printf "%-11.11s %3d%% ${MAGENTA}%s${NC} %9s" "$country" "$pct" "$(bar $((pct / 20 > 0 ? pct / 20 : 1)) 5)" "$(format_bytes $bytes)")")
+                done < <(awk -F'|' '$1 != "" && $3 > 0 {printf "%.0f|%s\n", $3, $1}' "$STATS_DIR/cumulative_data" 2>/dev/null | sort -t'|' -k1 -nr | head -5)
+            fi
+        fi
+        if [ ${#left_lines[@]} -gt 0 ] || [ ${#right_lines[@]} -gt 0 ]; then
+            local _country_label="CONNECTIONS BY COUNTRY"
+            for i in $(relay_ids); do [ "$(get_container_relay_type $i)" = "bridge" ] && _country_label="CLIENTS BY COUNTRY (24h)"; done
+            printf "  ${GREEN}${BOLD}%-30s${NC} ${YELLOW}${BOLD}%s${NC}${EL}\n" "$_country_label" "TOP 5 UPLOAD (all time)"
+            for ((ri=0; ri<${#left_lines[@]} || ri<${#right_lines[@]}; ri++)); do
+                if [ -n "${left_lines[$ri]:-}" ]; then
+                    echo -e "  ${left_lines[$ri]}   ${right_lines[$ri]:-}${EL}"
+                else
+                    echo -e "  $(printf '%-31s' "")${right_lines[$ri]}${EL}"
+                fi
+            done
+            echo -e "${EL}"
+        fi
+
+        # Snowflake
+        if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
+            echo -e "${CYAN}═══ Snowflake Proxy (WebRTC) ═══${NC}${EL}"
+            if [ "$sf_run" -gt 0 ]; then
+                echo -e "  Status: ${GREEN}Running${NC} (${sf_run}/${SNOWFLAKE_COUNT:-1})  Connections: ${GREEN}${sf_conns}${NC}  Traffic: ↓ $(format_bytes $sf_in)  ↑ $(format_bytes $sf_out)${EL}"
+                # Country breakdown (top 5)
+                sum=$(awk -F'|' '{s+=$1} END {printf "%.0f", s}' "$_tmpdir/sf_countries" 2>/dev/null)
+                if [ "${sum:-0}" -gt 0 ]; then
                     while IFS='|' read -r cnt country; do
-                        [ -z "$country" ] && continue
-                        local pct=$((cnt * 100 / sf_total))
-                        local _sfname=$(country_code_to_name "$country")
-                        printf "  %-14s %3d%%  %5s connections${EL}\n" "$_sfname" "$pct" "$cnt"
-                    done <<< "$sf_countries"
+                        printf "  %-14.14s %3d%%  %5s connections${EL}\n" "$(country_code_to_name "$country")" "$((cnt * 100 / sum))" "$cnt"
+                    done < <(head -5 "$_tmpdir/sf_countries")
                 fi
             else
                 echo -e "  Status: ${RED}Stopped${NC}${EL}"
@@ -4815,28 +5683,34 @@ show_dashboard() {
             echo -e "${EL}"
         fi
 
-        # Unbounded (Lantern) stats (from parallel-fetched cache)
+        # Unbounded (Lantern)
         if [ "$UNBOUNDED_ENABLED" = "true" ]; then
             echo -e "${CYAN}═══ Unbounded Proxy (Lantern) ═══${NC}${EL}"
-            if [ -f "$_tmpdir/ub_stats" ]; then
-                local ub_stats="$_cached_ub_stats"
-                local ub_live=$(echo "$ub_stats" | awk '{print $1}')
-                local ub_total=$(echo "$ub_stats" | awk '{print $2}')
-                echo -e "  Status: ${GREEN}Running${NC}  Live: ${GREEN}${ub_live:-0}${NC}  All-time: ${ub_total:-0}${EL}"
+            if [ -s "$_tmpdir/ub_stats" ]; then
+                echo -e "  Status: ${GREEN}Running${NC}  Live: ${GREEN}${ub_live}${NC}  All-time: ${ub_total}${EL}"
             else
                 echo -e "  Status: ${RED}Stopped${NC}${EL}"
             fi
             echo -e "${EL}"
         fi
 
-        # MTProxy stats (from parallel-fetched cache)
+        # WebTunnel
+        if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+            echo -e "${CYAN}═══ WebTunnel Bridge ═══${NC}${EL}"
+            if [ "$wt_run" = "1" ]; then
+                echo -e "  Status: ${GREEN}Running${NC}  Connections: ${GREEN}${wt_conn}${NC}  Traffic: ↓ $(format_bytes $wt_in)  ↑ $(format_bytes $wt_out)${EL}"
+                echo -e "  Website: https://${WEBTUNNEL_DOMAIN}${EL}"
+            else
+                echo -e "  Status: ${RED}Stopped${NC}${EL}"
+            fi
+            echo -e "${EL}"
+        fi
+
+        # MTProxy
         if [ "$MTPROXY_ENABLED" = "true" ]; then
             echo -e "${CYAN}═══ MTProxy (Telegram) ═══${NC}${EL}"
-            if [ -f "$_tmpdir/mtp_stats" ]; then
-                local mtp_stats=$(cat "$_tmpdir/mtp_stats")
-                local mtp_in=$(echo "$mtp_stats" | awk '{print $1}')
-                local mtp_out=$(echo "$mtp_stats" | awk '{print $2}')
-                echo -e "  Status: ${GREEN}Running${NC}  Traffic: ↓ $(format_bytes ${mtp_in:-0})  ↑ $(format_bytes ${mtp_out:-0})${EL}"
+            if [ -s "$_tmpdir/mtp_stats" ]; then
+                echo -e "  Status: ${GREEN}Running${NC}  Traffic: ↓ $(format_bytes $mtp_in)  ↑ $(format_bytes $mtp_out)${EL}"
                 echo -e "  Port: ${MTPROXY_PORT}  |  FakeTLS Domain: ${MTPROXY_DOMAIN}${EL}"
             else
                 echo -e "  Status: ${RED}Stopped${NC}${EL}"
@@ -4844,70 +5718,72 @@ show_dashboard() {
             echo -e "${EL}"
         fi
 
-        # Per-container status (compact) — reuse parallel-fetched data
+        # Per-container status (compact)
         if [ "$count" -gt 1 ]; then
             echo -e "${CYAN}═══ Per-Container ═══${NC}${EL}"
             for i in $(seq 1 $count); do
-                local cname=$(get_container_name $i)
-                local c_status="${RED}STOP${NC}"
-                local c_info=""
-                if [ -f "$_tmpdir/c_${i}" ]; then
-                    read -r c_run c_rb c_wb c_circ c_conn c_start < "$_tmpdir/c_${i}"
-                    if [ "${c_run:-0}" = "1" ]; then
-                        c_status="${GREEN} UP ${NC}"
-                        c_info="↓$(format_bytes ${c_rb:-0}) ↑$(format_bytes ${c_wb:-0}) C:${c_circ:-0}"
-                    fi
+                read -r c_run c_rb c_wb c_circ c_conn c_up < "$_tmpdir/c_${i}" || c_run=0
+                if [ "$c_run" = "1" ]; then
+                    echo -e "  $(printf '%-14s' "$(get_container_name $i)") [${GREEN} UP ${NC}] ↓$(format_bytes $c_rb) ↑$(format_bytes $c_wb) C:${c_circ}${EL}"
+                else
+                    echo -e "  $(printf '%-14s' "$(get_container_name $i)") [${RED}STOP${NC}]${EL}"
                 fi
-                printf "  %-14s [${c_status}] %s${EL}\n" "$cname" "$c_info"
             done
             echo -e "${EL}"
         fi
 
         rm -rf "$_tmpdir"
-
-        echo -e "${BOLD}Refreshes every 5 seconds. Press any key to return to menu...${NC}${EL}"
-
-        # Clear leftover lines
-        if ! tput ed 2>/dev/null; then
-            printf "\033[J"
-        fi
-
-        # Wait 4s for keypress
-        if read -t 4 -n 1 -s < /dev/tty 2>/dev/null; then
-            stop_dashboard=1
-        fi
+        echo -ne "${BOLD}Refreshes every 5 seconds. Press any key to return...${NC}${EL}"
+        } | screen_fit
+        screen_clear_rest
+        screen_wait 4 && break
     done
-
-    _dashboard_cleanup
-    trap - INT TERM RETURN
+    screen_close
 }
 
 #═══════════════════════════════════════════════════════════════════════
 # Advanced Stats (Phase 3)
 #═══════════════════════════════════════════════════════════════════════
 
+# One line of the container table. "-" stands for "no value".
+print_stats_row() {
+    local status="$2"
+    if [ "$status" = "RUNNING" ]; then status="${GREEN}RUNNING ${NC}"; else status="${RED}STOPPED ${NC}"; fi
+    echo -e "  $(printf '%-18.18s' "$1") ${status} $(printf '%-10s %-10s %-8s %-8s %-8s' "${3:--}" "${4:--}" "${5:--}" "${6:--}" "${7:--}")\033[K"
+}
+
 show_advanced_stats() {
-    load_settings
-    local stop_stats=0
-    _stats_cleanup() {
-        echo -ne "\033[?25h"
-        tput rmcup 2>/dev/null || true
-    }
-    trap '_stats_cleanup; stop_stats=1' INT TERM
-    trap '_stats_cleanup' RETURN
+    load_settings || return 1
+    local EL="\033[K"
+    local count=${CONTAINER_COUNT:-1} i
 
-    tput smcup 2>/dev/null || true
-    echo -ne "\033[?25l"
-    clear
-
-    while [ $stop_stats -eq 0 ]; do
-        if ! tput cup 0 0 2>/dev/null; then
-            printf "\033[H"
+    screen_open
+    while [ "$_SCREEN_STOP" -eq 0 ]; do
+        # Collect in parallel
+        local _dir
+        _dir=$(mktemp -d "${TMPDIR:-/tmp}/.tor_adv.$$.XXXXXX") || break
+        ( timeout 10 docker stats --no-stream --format "{{.Name}} {{.CPUPerc}}" > "$_dir/cpu" ) 2>/dev/null &
+        for i in $(relay_ids); do
+            ( get_relay_sample $i > "$_dir/c_${i}" ) 2>/dev/null &
+        done
+        if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
+            for i in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
+                ( container_running "$(get_snowflake_name $i)" && get_snowflake_instance_stats $i > "$_dir/sf_${i}" ) 2>/dev/null &
+            done
+            ( get_snowflake_country_stats > "$_dir/sf_countries" ) 2>/dev/null &
         fi
+        if [ "$UNBOUNDED_ENABLED" = "true" ]; then
+            ( is_unbounded_running && get_unbounded_stats > "$_dir/ub" ) 2>/dev/null &
+        fi
+        if [ "$MTPROXY_ENABLED" = "true" ]; then
+            ( is_mtproxy_running && get_mtproxy_stats > "$_dir/mtp" ) 2>/dev/null &
+        fi
+        wait
+        [ "$_SCREEN_STOP" -eq 0 ] || { rm -rf "$_dir"; break; }
+        _cpu_of() { awk -v n="$1" '$1 == n {print $2}' "$_dir/cpu" 2>/dev/null; }
 
-        local EL="\033[K"
-        local count=${CONTAINER_COUNT:-1}
-
+        screen_home
+        {
         local _bar="═══════════════════════════════════════════════════════════════════"
         echo -e "${CYAN}╔${_bar}╗${NC}${EL}"
         printf "${CYAN}║${NC}  🧅 %-62s${CYAN}║${NC}${EL}\n" "TORWARE ADVANCED STATISTICS"
@@ -4917,1229 +5793,760 @@ show_advanced_stats() {
         # Per-container detailed stats
         echo -e "${CYAN}═══ Container Details ═══${NC}${EL}"
         printf "  ${BOLD}%-18s %-8s %-10s %-10s %-8s %-8s %-8s${NC}${EL}\n" "Name" "Status" "Download" "Upload" "Circuits" "Conns" "CPU"
-
-        # Cache docker ps and docker stats once
-        local _adv_running
-        _adv_running=$(docker ps --format '{{.Names}}' 2>/dev/null)
-        local docker_stats_out
-        docker_stats_out=$(timeout 10 docker stats --no-stream --format "{{.Name}} {{.CPUPerc}} {{.MemUsage}}" 2>/dev/null)
-
-        # Parallel ControlPort queries for all containers
-        local _adv_tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/.tor_adv.$$.XXXXXX")
-        for i in $(seq 1 $count); do
-            (
-                local cname=$(get_container_name $i)
-                local port=$(get_container_controlport $i)
-                if echo "$_adv_running" | grep -q "^${cname}$"; then
-                    local result
-                    result=$(controlport_query "$port" \
-                        "GETINFO traffic/read" \
-                        "GETINFO traffic/written" \
-                        "GETINFO circuit-status" \
-                        "GETINFO orconn-status" 2>/dev/null)
-                    local rb=$(echo "$result" | sed -n 's/.*traffic\/read=\([0-9]*\).*/\1/p' | head -1 2>/dev/null || echo "0")
-                    local wb=$(echo "$result" | sed -n 's/.*traffic\/written=\([0-9]*\).*/\1/p' | head -1 2>/dev/null || echo "0")
-                    local circ=$(echo "$result" | grep -cE '^[0-9]+ (BUILT|EXTENDED|LAUNCHED)' 2>/dev/null || echo "0")
-                    local conn=$(echo "$result" | grep -c '\$' 2>/dev/null || echo "0")
-                    rb=${rb//[^0-9]/}; rb=${rb:-0}
-                    wb=${wb//[^0-9]/}; wb=${wb:-0}
-                    circ=${circ//[^0-9]/}; circ=${circ:-0}
-                    conn=${conn//[^0-9]/}; conn=${conn:-0}
-                    echo "1 $rb $wb $circ $conn" > "$_adv_tmpdir/c_${i}"
+        local cname a b c d e _up
+        for i in $(relay_ids); do
+            cname=$(get_container_name $i)
+            read -r a b c d e _up < "$_dir/c_${i}" || a=0
+            if [ "$a" = "1" ]; then
+                print_stats_row "$cname" RUNNING "$(format_bytes $b)" "$(format_bytes $c)" "$d" "$e" "$(_cpu_of "$cname")"
+            else
+                print_stats_row "$cname" STOPPED
+            fi
+        done
+        if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
+            for i in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
+                cname=$(get_snowflake_name $i)
+                if [ -s "$_dir/sf_${i}" ]; then
+                    read -r a b c < "$_dir/sf_${i}"
+                    print_stats_row "$cname" RUNNING "$(format_bytes $b)" "$(format_bytes $c)" "" "$a" "$(_cpu_of "$cname")"
                 else
-                    echo "0 0 0 0 0" > "$_adv_tmpdir/c_${i}"
+                    print_stats_row "$cname" STOPPED
                 fi
-            ) &
-        done
-        # Snowflake + Unbounded stats in parallel too
-        if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
-            for _sfi in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
-                ( get_snowflake_instance_stats $_sfi > "$_adv_tmpdir/sf_${_sfi}" ) 2>/dev/null &
-            done
-            ( get_snowflake_country_stats > "$_adv_tmpdir/sf_countries" ) 2>/dev/null &
-        fi
-        if [ "$UNBOUNDED_ENABLED" = "true" ] && echo "$_adv_running" | grep -q "^${UNBOUNDED_CONTAINER}$"; then
-            ( get_unbounded_stats > "$_adv_tmpdir/ub_stats" ) 2>/dev/null &
-        fi
-        wait
-
-        for i in $(seq 1 $count); do
-            local cname=$(get_container_name $i)
-            local status="${RED}STOPPED${NC}"
-            local dl="" ul="" circ="" conn="" cpu=""
-
-            if [ -f "$_adv_tmpdir/c_${i}" ]; then
-                read -r _arun _arb _awb _acirc _aconn < "$_adv_tmpdir/c_${i}"
-                if [ "${_arun:-0}" = "1" ]; then
-                    status="${GREEN}RUNNING${NC}"
-                    dl=$(format_bytes ${_arb:-0})
-                    ul=$(format_bytes ${_awb:-0})
-                    circ=${_acirc:-0}
-                    conn=${_aconn:-0}
-                    cpu=$(echo "$docker_stats_out" | grep "^${cname} " | awk '{print $2}')
-                fi
-            fi
-            printf "  %-18s %-20b %-10s %-10s %-8s %-8s %-8s${EL}\n" \
-                "$cname" "$status" "${dl:-–}" "${ul:-–}" "${circ:-–}" "${conn:-–}" "${cpu:-–}"
-        done
-
-        # Snowflake rows (from cached parallel data)
-        if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
-            for _sfi in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
-                local _sf_cname=$(get_snowflake_name $_sfi)
-                local sf_status="${RED}STOPPED${NC}"
-                local sf_dl="" sf_ul="" sf_conns_adv="" sf_cpu=""
-                if echo "$_adv_running" | grep -q "^${_sf_cname}$"; then
-                    sf_status="${GREEN}RUNNING${NC}"
-                    if [ -f "$_adv_tmpdir/sf_${_sfi}" ]; then
-                        local sf_s=$(cat "$_adv_tmpdir/sf_${_sfi}")
-                        sf_conns_adv=$(echo "$sf_s" | awk '{print $1}')
-                        sf_dl=$(format_bytes $(echo "$sf_s" | awk '{print $2}'))
-                        sf_ul=$(format_bytes $(echo "$sf_s" | awk '{print $3}'))
-                    fi
-                    sf_cpu=$(echo "$docker_stats_out" | grep "^${_sf_cname} " | awk '{print $2}')
-                fi
-                printf "  %-18s %-20b %-10s %-10s %-8s %-8s %-8s${EL}\n" \
-                    "$_sf_cname" "$sf_status" "${sf_dl:-–}" "${sf_ul:-–}" "${sf_conns_adv:-–}" "–" "${sf_cpu:-–}"
             done
         fi
-
-        # Unbounded row (from cached parallel data)
         if [ "$UNBOUNDED_ENABLED" = "true" ]; then
-            local _ub_cname="$UNBOUNDED_CONTAINER"
-            local ub_status="${RED}STOPPED${NC}"
-            local ub_live_adv=0 ub_total_adv=0 ub_cpu=""
-            if echo "$_adv_running" | grep -q "^${_ub_cname}$"; then
-                ub_status="${GREEN}RUNNING${NC}"
-                if [ -f "$_adv_tmpdir/ub_stats" ]; then
-                    local ub_s=$(cat "$_adv_tmpdir/ub_stats")
-                    ub_live_adv=$(echo "$ub_s" | awk '{print $1}')
-                    ub_total_adv=$(echo "$ub_s" | awk '{print $2}')
-                fi
-                ub_cpu=$(echo "$docker_stats_out" | grep "^${_ub_cname} " | awk '{print $2}')
+            if [ -s "$_dir/ub" ]; then
+                read -r a b < "$_dir/ub"
+                print_stats_row "$UNBOUNDED_CONTAINER" RUNNING "" "" "" "$a" "$(_cpu_of "$UNBOUNDED_CONTAINER")"
+            else
+                print_stats_row "$UNBOUNDED_CONTAINER" STOPPED
             fi
-            printf "  %-18s %-20b %-10s %-10s %-8s %-8s %-8s${EL}\n" \
-                "$_ub_cname" "$ub_status" "–" "–" "–" "${ub_live_adv:-0}" "${ub_cpu:-–}"
         fi
-
-        # MTProxy row
         if [ "$MTPROXY_ENABLED" = "true" ]; then
-            local _mtp_cname="$MTPROXY_CONTAINER"
-            local mtp_status="${RED}STOPPED${NC}"
-            local mtp_dl="" mtp_ul="" mtp_cpu=""
-            if echo "$_adv_running" | grep -q "^${_mtp_cname}$"; then
-                mtp_status="${GREEN}RUNNING${NC}"
-                local mtp_stats=$(get_mtproxy_stats 2>/dev/null)
-                local mtp_in=$(echo "$mtp_stats" | awk '{print $1}')
-                local mtp_out=$(echo "$mtp_stats" | awk '{print $2}')
-                mtp_dl=$(format_bytes ${mtp_in:-0})
-                mtp_ul=$(format_bytes ${mtp_out:-0})
-                mtp_cpu=$(echo "$docker_stats_out" | grep "^${_mtp_cname} " | awk '{print $2}')
+            if [ -s "$_dir/mtp" ]; then
+                read -r a b < "$_dir/mtp"
+                print_stats_row "$MTPROXY_CONTAINER" RUNNING "$(format_bytes $a)" "$(format_bytes $b)" "" "" "$(_cpu_of "$MTPROXY_CONTAINER")"
+            else
+                print_stats_row "$MTPROXY_CONTAINER" STOPPED
             fi
-            printf "  %-18s %-20b %-10s %-10s %-8s %-8s %-8s${EL}\n" \
-                "$_mtp_cname" "$mtp_status" "${mtp_dl:-–}" "${mtp_ul:-–}" "–" "–" "${mtp_cpu:-–}"
         fi
-
         echo -e "${EL}"
 
-        # Snowflake detailed stats (from cached parallel data)
-        if [ "$SNOWFLAKE_ENABLED" = "true" ] && echo "$_adv_running" | grep -q "^snowflake-proxy$"; then
-            echo -e "${CYAN}═══ Snowflake Proxy Details ═══${NC}${EL}"
-            local _adv_sf_country
-            _adv_sf_country=$(cat "$_adv_tmpdir/sf_countries" 2>/dev/null)
-            if [ -n "$_adv_sf_country" ]; then
-                local _adv_sf_total=0
-                while IFS='|' read -r _asc _asco; do
-                    _adv_sf_total=$((_adv_sf_total + _asc))
-                done <<< "$_adv_sf_country"
-                [ "$_adv_sf_total" -eq 0 ] && _adv_sf_total=1
-
-                echo -e "  ${BOLD}Top 5 Countries by Connections${NC}${EL}"
-                printf "  ${BOLD}%-20s %8s %6s   %-20s${NC}${EL}\n" "Country" "Conns" "Pct" "Activity"
-                echo "$_adv_sf_country" | head -5 | while IFS='|' read -r _asc _asco; do
-                    [ -z "$_asco" ] && continue
-                    _asco=$(country_code_to_name "$_asco")
-                    local _aspct=$((_asc * 100 / _adv_sf_total))
-                    local _asbl=$((_aspct / 5)); [ "$_asbl" -lt 1 ] && _asbl=1; [ "$_asbl" -gt 20 ] && _asbl=20
-                    local _asbf=""; for ((_asi=0; _asi<_asbl; _asi++)); do _asbf+="█"; done
-                    printf "  %-20.20s %8s %5d%%   ${MAGENTA}%s${NC}${EL}\n" "$_asco" "$_asc" "$_aspct" "$_asbf"
-                done
-            fi
+        # Snowflake countries
+        local sum pct cnt country
+        sum=$(awk -F'|' '{s+=$1} END {printf "%.0f", s}' "$_dir/sf_countries" 2>/dev/null)
+        if [ "${sum:-0}" -gt 0 ]; then
+            echo -e "${CYAN}═══ Snowflake: Top 5 Countries by Connections ═══${NC}${EL}"
+            printf "  ${BOLD}%-20s %8s %6s   %-20s${NC}${EL}\n" "Country" "Conns" "Pct" "Activity"
+            while IFS='|' read -r cnt country; do
+                pct=$((cnt * 100 / sum))
+                printf "  %-20.20s %8s %5d%%   ${MAGENTA}%s${NC}${EL}\n" "$(country_code_to_name "$country")" "$cnt" "$pct" "$(bar $((pct / 5 > 0 ? pct / 5 : 1)) 20)"
+            done < <(head -5 "$_dir/sf_countries")
             echo -e "${EL}"
         fi
 
         # Country charts from tracker data
-        local data_file="$STATS_DIR/cumulative_data"
-        local ips_file="$STATS_DIR/cumulative_ips"
-
-        if [ -s "$data_file" ]; then
+        local data_file="$STATS_DIR/cumulative_data" up_bytes
+        sum=$(awk -F'|' '{s+=$2+$3} END {printf "%.0f", s}' "$data_file" 2>/dev/null)
+        if [ "${sum:-0}" -gt 0 ]; then
             echo -e "${CYAN}═══ Top 5 Countries by Traffic (All-Time) ═══${NC}${EL}"
-            # Combine upload+download per country, sort by total
-            local _combined_traffic
-            _combined_traffic=$(awk -F'|' '{if($1!="") { dl[$1]+=$2; ul[$1]+=$3 }} END { for(c in dl) printf "%d|%d|%s\n", dl[c]+ul[c], ul[c], c }' "$data_file" 2>/dev/null | sort -t'|' -k1 -nr)
-            local top5_traffic=$(echo "$_combined_traffic" | head -5)
-            local _total_traffic=0
-            if [ -n "$_combined_traffic" ]; then
-                while IFS='|' read -r tot rest; do
-                    tot=$(printf '%.0f' "${tot:-0}" 2>/dev/null) || tot=0
-                    _total_traffic=$((_total_traffic + tot))
-                done <<< "$_combined_traffic"
-            fi
-            [ "$_total_traffic" -eq 0 ] && _total_traffic=1
-
             printf "  ${BOLD}%-14s %4s %-12s %10s %10s${NC}${EL}\n" "Country" "Pct" "" "Upload" "Download"
-            if [ -n "$top5_traffic" ]; then
-                while IFS='|' read -r total_bytes up_bytes country; do
-                    [ -z "$country" ] && continue
-                    total_bytes=$(printf '%.0f' "${total_bytes:-0}" 2>/dev/null) || total_bytes=0
-                    up_bytes=$(printf '%.0f' "${up_bytes:-0}" 2>/dev/null) || up_bytes=0
-                    local dl_bytes=$((total_bytes - up_bytes))
-                    local pct=$((total_bytes * 100 / _total_traffic))
-                    local bl=$((pct / 5)); [ "$bl" -lt 1 ] && bl=1; [ "$bl" -gt 12 ] && bl=12
-                    local bf=""; for ((bi=0; bi<bl; bi++)); do bf+="█"; done
-                    printf "  %-14.14s %3d%% ${MAGENTA}%-12s${NC} %10s %10s${EL}\n" "$country" "$pct" "$bf" "$(format_bytes $up_bytes)" "$(format_bytes $dl_bytes)"
-                done <<< "$top5_traffic"
-            fi
+            while IFS='|' read -r cnt up_bytes country; do
+                pct=$((cnt * 100 / sum))
+                printf "  %-14.14s %3d%% ${MAGENTA}%s${NC} %10s %10s${EL}\n" "$country" "$pct" "$(bar $((pct / 8 > 0 ? pct / 8 : 1)) 12)" "$(format_bytes $up_bytes)" "$(format_bytes $((cnt - up_bytes)))"
+            done < <(awk -F'|' '$1 != "" { d[$1]+=$2; u[$1]+=$3 } END { for (c in u) printf "%.0f|%.0f|%s\n", d[c]+u[c], u[c], c }' "$data_file" 2>/dev/null | sort -t'|' -k1 -nr | head -5)
+            echo -e "  ${DIM}Estimate: Tor does not report traffic per country. Totals are divided by client count.${NC}${EL}"
             echo -e "${EL}"
         fi
 
-        if [ -s "$ips_file" ]; then
-            local total_ips
-            total_ips=$(wc -l < "$ips_file" 2>/dev/null || echo "0")
-            local unique_countries
-            unique_countries=$(awk -F'|' '{print $1}' "$ips_file" 2>/dev/null | sort -u | wc -l)
-            echo -e "  ${BOLD}Lifetime:${NC} ${GREEN}${total_ips}${NC} unique IPs from ${GREEN}${unique_countries}${NC} countries${EL}"
+        if [ "$MTPROXY_ENABLED" = "true" ]; then
+            echo -e "  MTProxy port: ${CYAN}${MTPROXY_PORT}${NC}  |  FakeTLS Domain: ${CYAN}${MTPROXY_DOMAIN}${NC}${EL}"
             echo -e "${EL}"
         fi
 
-        # Unbounded detailed stats
-        if [ "$UNBOUNDED_ENABLED" = "true" ] && echo "$_adv_running" | grep -q "^${UNBOUNDED_CONTAINER}$"; then
-            echo -e "${CYAN}═══ Unbounded Proxy (Lantern) ═══${NC}${EL}"
-            if [ -f "$_adv_tmpdir/ub_stats" ]; then
-                local _ub_detail=$(cat "$_adv_tmpdir/ub_stats")
-                local _ub_live=$(echo "$_ub_detail" | awk '{print $1}')
-                local _ub_alltime=$(echo "$_ub_detail" | awk '{print $2}')
-                echo -e "  Live connections: ${GREEN}${_ub_live:-0}${NC}  |  All-time served: ${_ub_alltime:-0}${EL}"
-            fi
-            echo -e "${EL}"
-        fi
-
-        # MTProxy detailed stats
-        if [ "$MTPROXY_ENABLED" = "true" ] && is_mtproxy_running; then
-            echo -e "${CYAN}═══ MTProxy (Telegram) ═══${NC}${EL}"
-            local _mtp_detail=$(get_mtproxy_stats 2>/dev/null)
-            local _mtp_in=$(echo "$_mtp_detail" | awk '{print $1}')
-            local _mtp_out=$(echo "$_mtp_detail" | awk '{print $2}')
-            echo -e "  Traffic: ↓ $(format_bytes ${_mtp_in:-0})  ↑ $(format_bytes ${_mtp_out:-0})${EL}"
-            echo -e "  Port: ${CYAN}${MTPROXY_PORT}${NC}  |  FakeTLS Domain: ${CYAN}${MTPROXY_DOMAIN}${NC}${EL}"
-            echo -e "${EL}"
-        fi
-
-        rm -rf "$_adv_tmpdir"
-
-        echo -e "${BOLD}Refreshes every 15 seconds. Press any key to return...${NC}${EL}"
-
-        if ! tput ed 2>/dev/null; then
-            printf "\033[J"
-        fi
-
-        if read -t 14 -n 1 -s < /dev/tty 2>/dev/null; then
-            stop_stats=1
-        fi
+        rm -rf "$_dir"
+        echo -ne "${BOLD}Refreshes every 15 seconds. Press any key to return...${NC}${EL}"
+        } | screen_fit
+        screen_clear_rest
+        screen_wait 14 && break
     done
-
-    _stats_cleanup
-    trap - INT TERM RETURN
+    unset -f _cpu_of
+    screen_close
 }
 
 #═══════════════════════════════════════════════════════════════════════
 # Live Peers by Country (Phase 3)
 #═══════════════════════════════════════════════════════════════════════
 
+# Table of "count|country" lines from stdin
+print_country_table() {
+    local label="$1" color="$2" max="$3" data sum pct cnt country n
+    data=$(cat)
+    sum=$(echo "$data" | awk -F'|' '{s+=$1} END {printf "%.0f", s}')
+    [ "${sum:-0}" -gt 0 ] || return 1
+    printf "  ${BOLD}%-20s %8s %7s   %-20s${NC}\033[K\n" "Country" "$label" "Pct" "Activity"
+    while IFS='|' read -r cnt country; do
+        pct=$((cnt * 100 / sum))
+        printf "  %-20.20s %8s %6d%%   ${color}%s${NC}\033[K\n" "$country" "$cnt" "$pct" "$(bar $((pct / 5 > 0 ? pct / 5 : 1)) 20)"
+    done < <(echo "$data" | head -n "$max")
+    n=$(echo "$data" | wc -l)
+    [ "$n" -le "$max" ] || echo -e "  ${DIM}... and $((n - max)) more countries${NC}\033[K"
+}
+
 show_peers() {
-    load_settings
-    local stop_peers=0
-    _peers_cleanup() {
-        echo -ne "\033[?25h"
-        tput rmcup 2>/dev/null || true
-    }
-    trap '_peers_cleanup; stop_peers=1' INT TERM
-    trap '_peers_cleanup' RETURN
+    load_settings || return 1
+    local EL="\033[K"
+    local count=${CONTAINER_COUNT:-1} i
 
-    tput smcup 2>/dev/null || true
-    echo -ne "\033[?25l"
-    clear
-
-    while [ $stop_peers -eq 0 ]; do
-        if ! tput cup 0 0 2>/dev/null; then
-            printf "\033[H"
+    screen_open
+    while [ "$_SCREEN_STOP" -eq 0 ]; do
+        local _dir
+        _dir=$(mktemp -d "${TMPDIR:-/tmp}/.tor_peers.$$.XXXXXX") || break
+        ( get_live_countries > "$_dir/countries" ) 2>/dev/null &
+        if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
+            ( is_snowflake_running && get_snowflake_stats > "$_dir/sf_stats" ) 2>/dev/null &
+            ( get_snowflake_country_stats > "$_dir/sf_countries" ) 2>/dev/null &
         fi
+        wait
+        [ "$_SCREEN_STOP" -eq 0 ] || { rm -rf "$_dir"; break; }
 
-        local EL="\033[K"
+        screen_home
+        {
         local _bar="═══════════════════════════════════════════════════════════════════"
         echo -e "${CYAN}╔${_bar}╗${NC}${EL}"
         printf "${CYAN}║${NC}  🧅 %-62s${CYAN}║${NC}${EL}\n" "LIVE CONNECTIONS BY COUNTRY"
         echo -e "${CYAN}╚${_bar}╝${NC}${EL}"
         echo -e "${EL}"
 
-        local count=${CONTAINER_COUNT:-1}
-        local snap_file="$STATS_DIR/tracker_snapshot"
+        # Limit to 5-10 countries based on terminal size
+        local max=$(( $(tput lines 2>/dev/null || echo 24) - 20 ))
+        [ "$max" -lt 5 ] && max=5
+        [ "$max" -gt 10 ] && max=10
 
-        # If no tracker snapshot, try direct ControlPort query as fallback
-        if [ ! -s "$snap_file" ]; then
-            local _fb_lines=""
-            for _pi in $(seq 1 $count); do
-                local _pport=$(get_container_controlport $_pi)
-                local _prtype=$(get_container_relay_type $_pi)
-                if [ "$_prtype" = "bridge" ]; then
-                    local _cs=$(controlport_query "$_pport" "GETINFO status/clients-seen" 2>/dev/null)
-                    local _csdata=$(echo "$_cs" | sed -n 's/.*CountrySummary=\([^ \r]*\).*/\1/p' | head -1 2>/dev/null)
-                    if [ -n "$_csdata" ]; then
-                        IFS=',' read -ra _cse <<< "$_csdata"
-                        for _ce in "${_cse[@]}"; do
-                            local _cc=$(echo "$_ce" | cut -d= -f1)
-                            local _cn=$(echo "$_ce" | cut -d= -f2)
-                            [ -z "$_cc" ] || [ -z "$_cn" ] && continue
-                            _fb_lines+="UP|$(country_code_to_name "$_cc")|${_cn}|bridge\n"
-                        done
-                    fi
-                else
-                    local _oc=$(controlport_query "$_pport" "GETINFO orconn-status" 2>/dev/null)
-                    local _ips=$(echo "$_oc" | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' 2>/dev/null | sort -u)
-                    if [ -n "$_ips" ]; then
-                        while read -r _ip; do
-                            [ -z "$_ip" ] && continue
-                            local _geo=$(tor_geo_lookup "$_ip" 2>/dev/null)
-                            _fb_lines+="UP|${_geo:-Unknown}|1|${_ip}\n"
-                        done <<< "$_ips"
-                    fi
-                fi
+        if [ -n "$(relay_ids)" ]; then
+            local has_bridge=false has_relay=false label="Conns"
+            for i in $(relay_ids); do
+                [ "$(get_container_relay_type $i)" = "bridge" ] && has_bridge=true || has_relay=true
             done
-            if [ -n "$_fb_lines" ]; then
-                printf '%b' "$_fb_lines" > "$snap_file.tmp.$$"
-                mv "$snap_file.tmp.$$" "$snap_file"
+            [ "$has_relay" = "false" ] && label="Clients"
+            if ! print_country_table "$label" "$GREEN" "$max" < "$_dir/countries"; then
+                echo -e "  ${DIM}No connections yet. The relay may still be starting.${NC}${EL}"
+                [ "$has_bridge" = "true" ] && echo -e "  ${DIM}New bridges can take hours to receive clients from Tor's distributor.${NC}${EL}"
+            elif [ "$has_bridge" = "true" ]; then
+                echo -e "  ${DIM}Bridge clients are counted by Tor over 24 hours and rounded up to a multiple of 8.${NC}${EL}"
             fi
         fi
 
-        if [ -s "$snap_file" ]; then
-            local snap_data
-            snap_data=$(awk -F'|' '{c[$2]+=$3} END{for(co in c) if(co!="") print c[co]"|"co}' "$snap_file" 2>/dev/null | sort -t'|' -k1 -nr)
-
-            if [ -n "$snap_data" ]; then
-                local total=0
-                while IFS='|' read -r cnt co; do
-                    total=$((total + cnt))
-                done <<< "$snap_data"
-                [ "$total" -eq 0 ] && total=1
-
-                # Limit to top 5-10 countries based on terminal size
-                local _term_rows=$(tput lines 2>/dev/null || echo 24)
-                local _max_countries=$((_term_rows - 27))
-                [ "$_max_countries" -lt 5 ] && _max_countries=5
-                [ "$_max_countries" -gt 10 ] && _max_countries=10
-
-                printf "  ${BOLD}%-20s %6s %8s   %-30s${NC}${EL}\n" "Country" "Traffic" "Pct" "Activity"
-
-                local _country_count=0
-                while IFS='|' read -r cnt country; do
-                    [ -z "$country" ] && continue
-                    _country_count=$((_country_count + 1))
-                    [ "$_country_count" -gt "$_max_countries" ] && break
-                    local pct=$((cnt * 100 / total))
-                    local bl=$((pct / 5)); [ "$bl" -lt 1 ] && bl=1; [ "$bl" -gt 20 ] && bl=20
-                    local bf=""; for ((bi=0; bi<bl; bi++)); do bf+="█"; done
-                    printf "  %-20.20s %6s %7d%%   ${GREEN}%s${NC}${EL}\n" "$country" "$(format_bytes $cnt)" "$pct" "$bf"
-                done <<< "$snap_data"
-                local _total_countries=$(echo "$snap_data" | wc -l)
-                if [ "$_total_countries" -gt "$_max_countries" ]; then
-                    echo -e "  ${DIM}... and $((_total_countries - _max_countries)) more countries${NC}${EL}"
-                fi
-            else
-                echo -e "  ${DIM}No circuit or client data available yet.${NC}${EL}"
-            fi
-        else
-            echo -e "  ${DIM}No connections yet. Bridge may still be bootstrapping.${NC}${EL}"
-            echo -e "  ${DIM}New bridges can take hours to receive clients from Tor's distributor.${NC}${EL}"
-        fi
-
-        # Snowflake section (parallel fetch)
-        local _peers_running
-        _peers_running=$(docker ps --format '{{.Names}}' 2>/dev/null)
-        local _peers_tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/.tor_peers.$$.XXXXXX")
-        if [ "$SNOWFLAKE_ENABLED" = "true" ] && echo "$_peers_running" | grep -q "^snowflake-proxy$"; then
-            ( get_snowflake_country_stats > "$_peers_tmpdir/sf_countries" ) 2>/dev/null &
-            ( get_snowflake_stats > "$_peers_tmpdir/sf_stats" ) 2>/dev/null &
-            wait
+        if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
             echo -e "${EL}"
-            local _sf_label2="Snowflake Proxy (WebRTC)"
-            [ "${SNOWFLAKE_COUNT:-1}" -gt 1 ] && _sf_label2="Snowflake Proxy (WebRTC) x${SNOWFLAKE_COUNT}"
-            echo -e "${CYAN}═══ ${_sf_label2} ═══${NC}${EL}"
-            local _sf_country=$(cat "$_peers_tmpdir/sf_countries" 2>/dev/null)
-            local _sf_stats=$(cat "$_peers_tmpdir/sf_stats" 2>/dev/null)
-            local _sf_conns=$(echo "$_sf_stats" | awk '{print $1}')
-            local _sf_in=$(echo "$_sf_stats" | awk '{print $2}')
-            local _sf_out=$(echo "$_sf_stats" | awk '{print $3}')
-            echo -e "  Total connections: ${GREEN}${_sf_conns:-0}${NC}  Traffic: ↓ $(format_bytes ${_sf_in:-0})  ↑ $(format_bytes ${_sf_out:-0})${EL}"
-
-            if [ -n "$_sf_country" ]; then
-                local _sf_total=0
-                while IFS='|' read -r _sc _sco; do
-                    _sf_total=$((_sf_total + _sc))
-                done <<< "$_sf_country"
-                [ "$_sf_total" -eq 0 ] && _sf_total=1
+            echo -e "${CYAN}═══ Snowflake Proxy (WebRTC) ═══${NC}${EL}"
+            if [ -s "$_dir/sf_stats" ]; then
+                local _sf_conns _sf_in _sf_out
+                read -r _sf_conns _sf_in _sf_out < "$_dir/sf_stats"
+                echo -e "  Total connections: ${GREEN}${_sf_conns}${NC}  Traffic: ↓ $(format_bytes $_sf_in)  ↑ $(format_bytes $_sf_out)${EL}"
                 echo -e "${EL}"
-                printf "  ${BOLD}%-20s %6s %8s   %-30s${NC}${EL}\n" "Country" "Conns" "Pct" "Activity"
-                echo "$_sf_country" | head -5 | while IFS='|' read -r _scnt _scountry; do
-                    [ -z "$_scountry" ] && continue
-                    _scountry=$(country_code_to_name "$_scountry")
-                    local _spct=$((_scnt * 100 / _sf_total))
-                    local _sbl=$((_spct / 5)); [ "$_sbl" -lt 1 ] && _sbl=1; [ "$_sbl" -gt 20 ] && _sbl=20
-                    local _sbf=""; for ((_si=0; _si<_sbl; _si++)); do _sbf+="█"; done
-                    printf "  %-20.20s %6s %7d%%   ${MAGENTA}%s${NC}${EL}\n" "$_scountry" "$_scnt" "$_spct" "$_sbf"
-                done
+                local cnt cc
+                while IFS='|' read -r cnt cc; do echo "$cnt|$(country_code_to_name "$cc")"; done < "$_dir/sf_countries" \
+                    | print_country_table "Conns" "$MAGENTA" 5 \
+                    || echo -e "  ${DIM}No Snowflake clients yet. Waiting for broker to assign connections...${NC}${EL}"
             else
-                echo -e "  ${DIM}No Snowflake clients yet. Waiting for broker to assign connections...${NC}${EL}"
+                echo -e "  Status: ${RED}Stopped${NC}${EL}"
             fi
         fi
-        rm -rf "$_peers_tmpdir" 2>/dev/null
+        if [ -z "$(relay_ids)" ] && [ "$SNOWFLAKE_ENABLED" != "true" ]; then
+            echo -e "  ${DIM}The enabled proxies do not report countries.${NC}${EL}"
+        fi
+        rm -rf "$_dir" 2>/dev/null
 
         echo -e "${EL}"
-        echo -e "${BOLD}Refreshes every 15 seconds. Press any key to return...${NC}${EL}"
-
-        if ! tput ed 2>/dev/null; then
-            printf "\033[J"
-        fi
-
-        if read -t 14 -n 1 -s < /dev/tty 2>/dev/null; then
-            stop_peers=1
-        fi
+        echo -ne "${BOLD}Refreshes every 15 seconds. Press any key to return...${NC}${EL}"
+        } | screen_fit
+        screen_clear_rest
+        screen_wait 14 && break
     done
-
-    _peers_cleanup
-    trap - INT TERM RETURN
+    screen_close
 }
 
 #═══════════════════════════════════════════════════════════════════════
 # Background Tracker Service (Phase 3)
 #═══════════════════════════════════════════════════════════════════════
 
-is_tracker_active() {
-    if command -v systemctl &>/dev/null; then
-        systemctl is-active torware-tracker.service &>/dev/null
-        return $?
-    fi
-    pgrep -f "torware-tracker.sh" &>/dev/null
+# Functions the background services share with this script. They are copied into the
+# generated scripts, so there is only one version of each.
+_SHARED_FUNCTIONS=(
+    config_sync_from_globals log_json log_info log_success log_warn log_error
+    validate_port valid_cpus valid_memory valid_domain
+    container_running container_exists format_bytes format_duration escape_md country_code_to_name
+    get_cpu_cores is_ipv4 get_public_ip load_public_ip read_settings_file normalize_settings load_settings
+    relay_ids get_container_name get_container_controlport get_container_relay_type is_webtunnel_running
+    get_snowflake_name get_snowflake_metrics_port count_snowflake_running is_snowflake_running
+    get_snowflake_stats get_snowflake_instance_stats get_snowflake_country_stats
+    is_unbounded_running get_unbounded_stats is_mtproxy_running get_mtproxy_stats
+    get_mtproxy_link_https
+    get_nc_cmd clear_relay_cache read_cache write_cache get_control_cookie controlport_query
+    parse_traffic_read parse_traffic_written count_circuits count_connections
+    get_tor_traffic get_tor_circuits get_tor_connections get_tor_fingerprint get_volume_name
+    get_tor_clients_seen get_relay_peer_countries get_container_uptime_secs get_container_stats
+    calc_uptime_pct
+    telegram_api telegram_send_message telegram_send_photo_file telegram_notify_mtproxy_started
+    telegram_build_report_text
+)
+
+# Start of a generated background script: constants, defaults and shared functions
+print_shared_code() {
+    local v
+    echo '#!/bin/bash'
+    echo "# Generated by torware.sh v${VERSION}. Changes are overwritten: edit torware.sh instead."
+    cat << 'EOF'
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -lt 2 ]; }; then
+    echo "Error: bash 4.2+ is required" >&2
+    exit 1
+fi
+umask 077
+declare -A CONFIG
+RED='' GREEN='' YELLOW='' BLUE='' CYAN='' MAGENTA='' BOLD='' DIM='' NC=''
+_PUBLIC_IP="" _PUBLIC_IP_TS=0
+EOF
+    for v in VERSION INSTALL_DIR STATS_DIR SNOWFLAKE_IMAGE MTPROXY_IMAGE UNBOUNDED_CONTAINER MTPROXY_CONTAINER WEBTUNNEL_CONTAINER WEBTUNNEL_WEB_CONTAINER; do
+        printf '%s=%q\n' "$v" "${!v}"
+    done
+    # Values for settings that an older settings.conf does not have
+    cat << 'EOF'
+RELAY_TYPE=bridge CONTAINER_COUNT=1 CONTROLPORT_BASE=9051 DATA_CAP_GB=0
+SNOWFLAKE_ENABLED=false SNOWFLAKE_COUNT=1 UNBOUNDED_ENABLED=false MTPROXY_ENABLED=false
+WEBTUNNEL_ENABLED=false WEBTUNNEL_WEB=caddy WEBTUNNEL_DOMAIN=
+TELEGRAM_ENABLED=false TELEGRAM_INTERVAL=6 TELEGRAM_START_HOUR=0
+TELEGRAM_ALERTS_ENABLED=true TELEGRAM_DAILY_SUMMARY=true TELEGRAM_WEEKLY_SUMMARY=true
+
+EOF
+    declare -f "${_SHARED_FUNCTIONS[@]}"
 }
 
-geo_lookup() {
-    local ip="$1"
-    local cache_file="$STATS_DIR/geoip_cache"
-
-    # Check cache
-    if [ -f "$cache_file" ]; then
-        local cached
-        local escaped_ip="${ip//./\\.}"
-        cached=$(grep "^${escaped_ip}|" "$cache_file" 2>/dev/null | head -1 | cut -d'|' -f2)
-        if [ -n "$cached" ]; then
-            echo "$cached"
-            return
-        fi
+# Write a generated script (stdin) in one step, so that a full disk cannot leave half of it
+install_generated_script() {
+    local dest="$1" tmp
+    tmp=$(mktemp "${dest}.XXXXXX") || return 1
+    if cat > "$tmp" && bash -n "$tmp" 2>/dev/null && [ "$(tail -n 1 "$tmp")" = "# End of script" ]; then
+        chmod 700 "$tmp" && mv "$tmp" "$dest" && return 0
     fi
-
-    # Try Tor's built-in GeoIP via ControlPort
-    local country=""
-    local port=$(get_container_controlport 1)
-    local result
-    result=$(controlport_query "$port" "GETINFO ip-to-country/$ip" 2>/dev/null)
-    local code
-    code=$(echo "$result" | sed -n "s/.*ip-to-country\/$ip=\([a-z]*\).*/\1/p" | head -1 2>/dev/null)
-
-    if [ -n "$code" ] && [ "$code" != "??" ]; then
-        country=$(country_code_to_name "$code")
-    fi
-
-    # Fallback to system GeoIP
-    if [ -z "$country" ]; then
-        if command -v geoiplookup &>/dev/null; then
-            country=$(geoiplookup "$ip" 2>/dev/null | awk -F: '/Country Edition/{gsub(/^ +/,"",$2); print $2}' | head -1)
-            country=$(echo "$country" | sed 's/,.*//')
-        elif command -v mmdblookup &>/dev/null; then
-            local db=""
-            [ -f /usr/share/GeoIP/GeoLite2-Country.mmdb ] && db="/usr/share/GeoIP/GeoLite2-Country.mmdb"
-            [ -f /var/lib/GeoIP/GeoLite2-Country.mmdb ] && db="/var/lib/GeoIP/GeoLite2-Country.mmdb"
-            if [ -n "$db" ]; then
-                country=$(mmdblookup --file "$db" --ip "$ip" country names en 2>/dev/null | grep '"' | sed 's/.*"\(.*\)".*/\1/')
-            fi
-        fi
-    fi
-
-    [ -z "$country" ] && country="Unknown"
-    # Sanitize country name (strip pipe, newlines, control chars)
-    country=$(printf '%s' "$country" | tr -d '|\n\r' | tr -cd '[:print:]' | head -c 50)
-    [ -z "$country" ] && country="Unknown"
-
-    # Cache it
-    if [ -n "$cache_file" ]; then
-        mkdir -p "$(dirname "$cache_file")"
-        [ ! -f "$cache_file" ] && ( umask 077; touch "$cache_file" )
-        echo "${ip}|${country}" >> "$cache_file"
-        # Trim cache if too large
-        local cache_lines
-        cache_lines=$(wc -l < "$cache_file" 2>/dev/null || echo "0")
-        if [ "$cache_lines" -gt 10000 ]; then
-            tail -5000 "$cache_file" > "${cache_file}.tmp"
-            mv "${cache_file}.tmp" "$cache_file"
-        fi
-    fi
-
-    echo "$country"
+    rm -f "$tmp"
+    log_error "Could not write $dest (disk full?)"
+    return 1
 }
 
 regenerate_tracker_script() {
     mkdir -p "$STATS_DIR"
+    chmod 700 "$STATS_DIR" 2>/dev/null || true
+    # Older versions kept the addresses of connected peers here
+    rm -f "$STATS_DIR/cumulative_ips" "$STATS_DIR/geoip_cache" 2>/dev/null
 
-    cat > "$INSTALL_DIR/torware-tracker.sh" << 'TRACKER_EOF'
-#!/bin/bash
-# Torware Tracker - Background ControlPort Monitor
-# Generated by torware.sh
+    { print_shared_code; cat << 'TRACKER_EOF'
 
-if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -lt 2 ]; }; then
-    echo "Error: torware-tracker requires bash 4.2+ (for associative arrays)" >&2
-    exit 1
-fi
+#───────────────────────────────────────────────────────────────────────
+# Tracker: records traffic, countries and uptime every 30 seconds
+#───────────────────────────────────────────────────────────────────────
 
-INSTALL_DIR="REPLACE_INSTALL_DIR"
-STATS_DIR="$INSTALL_DIR/relay_stats"
-CONTROLPORT_BASE=REPLACE_CONTROLPORT_BASE
-CONTAINER_COUNT=REPLACE_CONTAINER_COUNT
+# Last counter value per source ("relay1 123 456"), kept on disk: the counters
+# only go back to zero when a container restarts, not when the tracker does.
+declare -A prev_in prev_out
+load_counters() {
+    local name in out
+    while read -r name in out; do
+        [[ "$in" =~ ^[0-9]+$ ]] && [[ "$out" =~ ^[0-9]+$ ]] || continue
+        prev_in[$name]=$in
+        prev_out[$name]=$out
+    done < "$STATS_DIR/tracker_counters"
+}
+
+# Replace a file with stdin, but only if all of it could be written
+replace_file() {
+    local tmp="$1.tmp"
+    if { cat && echo "#"; } > "$tmp" 2>/dev/null && [ "$(tail -n 1 "$tmp")" = "#" ]; then
+        # "#" proves the write was complete; it is not part of the data
+        sed -i '$d' "$tmp" && mv "$tmp" "$1" && return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+# Sets d_in and d_out to the traffic since the last look
+take_delta() {
+    local name="$1" in="$2" out="$3"
+    d_in=$((in - ${prev_in[$name]:-0}))
+    d_out=$((out - ${prev_out[$name]:-0}))
+    # Smaller than before: the container was restarted
+    [ "$d_in" -ge 0 ] || d_in=$in
+    [ "$d_out" -ge 0 ] || d_out=$out
+    prev_in[$name]=$in
+    prev_out[$name]=$out
+    sum_in=$((sum_in + d_in))
+    sum_out=$((sum_out + d_out))
+}
+
+# "count|country" of the clients or peers of one relay
+relay_countries() {
+    local entry
+    if [ "$(get_container_relay_type "$1")" = "bridge" ]; then
+        for entry in $(get_tor_clients_seen "$1" | tr ',' ' '); do
+            [[ "${entry#*=}" =~ ^[0-9]+$ ]] && echo "${entry#*=}|$(country_code_to_name "${entry%%=*}")"
+        done
+    else
+        get_relay_peer_countries "$1" | sort | uniq -c | sed 's/^ *\([0-9]*\) /\1|/'
+    fi
+}
+
+# A changed home IP makes the relay unreachable until Tor announces the new one
+update_address() {
+    local i port cur
+    load_public_ip || return 0
+    for i in $(relay_ids); do
+        container_running "$(get_container_name "$i")" || continue
+        port=$(get_container_controlport "$i")
+        cur=$(controlport_query "$port" "GETCONF Address" | sed -n 's/^250 Address=\(.*\)$/\1/p')
+        if is_ipv4 "$cur" && [ "$cur" != "$_PUBLIC_IP" ]; then
+            controlport_query "$port" "SETCONF Address=$_PUBLIC_IP" >/dev/null && log_info "$(get_container_name "$i"): public IP changed, Tor was told the new address"
+        fi
+    done
+}
+
+track_once() {
+    local i traffic in out countries snapshot="" by_country="" d_in d_out sum_in=0 sum_out=0
+    for i in $(relay_ids); do
+        container_running "$(get_container_name "$i")" || continue
+        countries=$(relay_countries "$i")
+        [ -n "$countries" ] && snapshot+=$(echo "$countries" | awk -F'|' -v t="$(get_container_relay_type "$i")" '{print "UP|" $2 "|" $1 "|" t}')$'\n'
+
+        # No answer is not the same as no traffic
+        traffic=$(controlport_query "$(get_container_controlport "$i")" "GETINFO traffic/read" "GETINFO traffic/written")
+        in=$(echo "$traffic" | parse_traffic_read)
+        out=$(echo "$traffic" | parse_traffic_written)
+        [ -n "$in" ] && [ -n "$out" ] || continue
+        take_delta "relay$i" "$in" "$out"
+        # Tor does not say how much each country used: divide by number of clients
+        [ -n "$countries" ] && by_country+=$(echo "$countries" | awk -F'|' -v i="$d_in" -v o="$d_out" '
+            {n[$2]+=$1; t+=$1} END {if (t>0) for (c in n) printf "%s|%.0f|%.0f\n", c, i*n[c]/t, o*n[c]/t}')$'\n'
+    done
+    if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
+        for i in $(seq 1 "${SNOWFLAKE_COUNT:-1}"); do
+            container_running "$(get_snowflake_name "$i")" || continue
+            # A zero counts too: it shows that the container was restarted
+            traffic=$(get_snowflake_instance_stats "$i") || continue
+            read -r _ in out <<< "$traffic"
+            take_delta "snowflake$i" "$in" "$out"
+        done
+    fi
+    if [ "$MTPROXY_ENABLED" = "true" ] && is_mtproxy_running && traffic=$(get_mtproxy_stats); then
+        read -r in out <<< "$traffic"
+        take_delta "mtproxy" "$in" "$out"
+    fi
+
+    printf '%s' "$snapshot" | replace_file "$STATS_DIR/tracker_snapshot"
+    [ $((sum_in + sum_out)) -gt 0 ] || return 0
+
+    # country|bytes in|bytes out, all time
+    { cat "$STATS_DIR/cumulative_data" 2>/dev/null; printf '%s' "$by_country"; } | awk -F'|' '
+        $1 != "" {i[$1]+=$2; o[$1]+=$3} END {for (c in i) printf "%s|%.0f|%.0f\n", c, i[c], o[c]}' | replace_file "$STATS_DIR/cumulative_data"
+    # bytes in|bytes out, all time
+    { cat "$STATS_DIR/traffic_totals" 2>/dev/null; echo "$sum_in|$sum_out"; } | awk -F'|' '
+        {i+=$1; o+=$2} END {printf "%.0f|%.0f\n", i, o}' | replace_file "$STATS_DIR/traffic_totals"
+    # hours since 1970|bytes in|bytes out, last 8 days
+    { cat "$STATS_DIR/bandwidth_history" 2>/dev/null; echo "$(( $(date +%s) / 3600 ))|$sum_in|$sum_out"; } | awk -F'|' '
+        $1 ~ /^[0-9]+$/ {i[$1]+=$2; o[$1]+=$3} END {for (h in i) printf "%d|%.0f|%.0f\n", h, i[h], o[h]}' | sort -n | tail -n 192 | replace_file "$STATS_DIR/bandwidth_history"
+    for i in "${!prev_in[@]}"; do echo "$i ${prev_in[$i]} ${prev_out[$i]}"; done | replace_file "$STATS_DIR/tracker_counters"
+}
+
+# time|running containers, once a minute for 8 days
+track_uptime() {
+    local i running=0 lines log_file="$STATS_DIR/uptime_log"
+    for i in $(relay_ids); do
+        container_running "$(get_container_name "$i")" && running=$((running + 1))
+    done
+    [ "$SNOWFLAKE_ENABLED" = "true" ] && running=$((running + $(count_snowflake_running)))
+    [ "$UNBOUNDED_ENABLED" = "true" ] && is_unbounded_running && running=$((running + 1))
+    [ "$MTPROXY_ENABLED" = "true" ] && is_mtproxy_running && running=$((running + 1))
+    echo "$(date +%s)|${running}" >> "$log_file"
+    lines=$(wc -l < "$log_file")
+    [ "$lines" -le 12000 ] || tail -n 11520 "$log_file" | replace_file "$log_file"
+}
 
 mkdir -p "$STATS_DIR"
-
-# Source settings (with whitelist validation)
-if [ -f "$INSTALL_DIR/settings.conf" ]; then
-    if ! grep -vE '^\s*$|^\s*#|^[A-Za-z_][A-Za-z0-9_]*='\''[^'\'']*'\''$|^[A-Za-z_][A-Za-z0-9_]*=[0-9]+$|^[A-Za-z_][A-Za-z0-9_]*=(true|false)$' "$INSTALL_DIR/settings.conf" 2>/dev/null | grep -q .; then
-        source "$INSTALL_DIR/settings.conf"
-    fi
-fi
-
-get_nc_cmd() {
-    if command -v ncat &>/dev/null; then echo "ncat"
-    elif command -v nc &>/dev/null; then echo "nc"
-    else echo ""; fi
-}
-
-get_control_cookie() {
-    local idx=$1
-    local vol="relay-data-${idx}"
-    local cache_file="${TMPDIR:-/tmp}/.tor_cookie_cache_${idx}"
-    [ -L "$cache_file" ] && rm -f "$cache_file"
-    if [ -f "$cache_file" ]; then
-        local mtime
-        mtime=$(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file" 2>/dev/null || echo 0)
-        local age=$(( $(date +%s) - mtime ))
-        if [ "$age" -lt 60 ] && [ "$age" -ge 0 ]; then cat "$cache_file"; return; fi
-    fi
-    local cookie
-    cookie=$(docker run --rm -v "${vol}:/data:ro" alpine \
-        sh -c 'od -A n -t x1 /data/control_auth_cookie 2>/dev/null | tr -d " \n"' 2>/dev/null)
-    if [ -n "$cookie" ]; then
-        ( umask 077; echo "$cookie" > "$cache_file" )
-    fi
-    echo "$cookie"
-}
-
-controlport_query() {
-    local port=$1; shift
-    local nc_cmd=$(get_nc_cmd)
-    [ -z "$nc_cmd" ] && return 1
-    local idx=$((port - CONTROLPORT_BASE + 1))
-    local cookie=$(get_control_cookie $idx)
-    [ -z "$cookie" ] && return 1
-    {
-        printf 'AUTHENTICATE %s\r\n' "$cookie"
-        for cmd in "$@"; do printf "%s\r\n" "$cmd"; done
-        printf "QUIT\r\n"
-    } | timeout 5 "$nc_cmd" 127.0.0.1 "$port" 2>/dev/null | tr -d '\r'
-}
-
-country_code_to_name() {
-    local cc="$1"
-    case "$cc" in
-        # Americas (18)
-        us) echo "United States" ;; ca) echo "Canada" ;; mx) echo "Mexico" ;;
-        br) echo "Brazil" ;; ar) echo "Argentina" ;; co) echo "Colombia" ;;
-        cl) echo "Chile" ;; pe) echo "Peru" ;; ve) echo "Venezuela" ;;
-        ec) echo "Ecuador" ;; bo) echo "Bolivia" ;; py) echo "Paraguay" ;;
-        uy) echo "Uruguay" ;; cu) echo "Cuba" ;; cr) echo "Costa Rica" ;;
-        pa) echo "Panama" ;; do) echo "Dominican Rep." ;; gt) echo "Guatemala" ;;
-        # Europe West (16)
-        gb|uk) echo "United Kingdom" ;; de) echo "Germany" ;; fr) echo "France" ;;
-        nl) echo "Netherlands" ;; be) echo "Belgium" ;; at) echo "Austria" ;;
-        ch) echo "Switzerland" ;; ie) echo "Ireland" ;; lu) echo "Luxembourg" ;;
-        es) echo "Spain" ;; pt) echo "Portugal" ;; it) echo "Italy" ;;
-        gr) echo "Greece" ;; mt) echo "Malta" ;; cy) echo "Cyprus" ;;
-        is) echo "Iceland" ;;
-        # Europe North (7)
-        se) echo "Sweden" ;; no) echo "Norway" ;; fi) echo "Finland" ;;
-        dk) echo "Denmark" ;; ee) echo "Estonia" ;; lv) echo "Latvia" ;;
-        lt) echo "Lithuania" ;;
-        # Europe East (16)
-        pl) echo "Poland" ;; cz) echo "Czech Rep." ;; sk) echo "Slovakia" ;;
-        hu) echo "Hungary" ;; ro) echo "Romania" ;; bg) echo "Bulgaria" ;;
-        hr) echo "Croatia" ;; rs) echo "Serbia" ;; si) echo "Slovenia" ;;
-        ba) echo "Bosnia" ;; mk) echo "N. Macedonia" ;; al) echo "Albania" ;;
-        me) echo "Montenegro" ;; ua) echo "Ukraine" ;; md) echo "Moldova" ;;
-        by) echo "Belarus" ;;
-        # Russia & Central Asia (6)
-        ru) echo "Russia" ;; kz) echo "Kazakhstan" ;; uz) echo "Uzbekistan" ;;
-        tm) echo "Turkmenistan" ;; kg) echo "Kyrgyzstan" ;; tj) echo "Tajikistan" ;;
-        # Middle East (10)
-        tr) echo "Turkey" ;; il) echo "Israel" ;; sa) echo "Saudi Arabia" ;;
-        ae) echo "UAE" ;; ir) echo "Iran" ;; iq) echo "Iraq" ;;
-        sy) echo "Syria" ;; jo) echo "Jordan" ;; lb) echo "Lebanon" ;;
-        qa) echo "Qatar" ;;
-        # Africa (12)
-        za) echo "South Africa" ;; ng) echo "Nigeria" ;; ke) echo "Kenya" ;;
-        eg) echo "Egypt" ;; ma) echo "Morocco" ;; tn) echo "Tunisia" ;;
-        gh) echo "Ghana" ;; et) echo "Ethiopia" ;; tz) echo "Tanzania" ;;
-        ug) echo "Uganda" ;; dz) echo "Algeria" ;; ly) echo "Libya" ;;
-        # Asia East (8)
-        cn) echo "China" ;; jp) echo "Japan" ;; kr) echo "South Korea" ;;
-        tw) echo "Taiwan" ;; hk) echo "Hong Kong" ;; mn) echo "Mongolia" ;;
-        kp) echo "North Korea" ;; mo) echo "Macau" ;;
-        # Asia South & Southeast (14)
-        in) echo "India" ;; pk) echo "Pakistan" ;; bd) echo "Bangladesh" ;;
-        np) echo "Nepal" ;; lk) echo "Sri Lanka" ;; mm) echo "Myanmar" ;;
-        th) echo "Thailand" ;; vn) echo "Vietnam" ;; ph) echo "Philippines" ;;
-        id) echo "Indonesia" ;; my) echo "Malaysia" ;; sg) echo "Singapore" ;;
-        kh) echo "Cambodia" ;; la) echo "Laos" ;;
-        # Oceania & Caucasus (6)
-        au) echo "Australia" ;; nz) echo "New Zealand" ;; ge) echo "Georgia" ;;
-        am) echo "Armenia" ;; az) echo "Azerbaijan" ;; bh) echo "Bahrain" ;;
-        mu) echo "Mauritius" ;; zm) echo "Zambia" ;; sd) echo "Sudan" ;;
-        zw) echo "Zimbabwe" ;; mz) echo "Mozambique" ;; cm) echo "Cameroon" ;;
-        ci) echo "Ivory Coast" ;; sn) echo "Senegal" ;; cd) echo "DR Congo" ;;
-        ao) echo "Angola" ;; om) echo "Oman" ;; kw) echo "Kuwait" ;;
-        '??') echo "Unknown" ;;
-        *) echo "$cc" | tr '[:lower:]' '[:upper:]' ;;
-    esac
-}
-
-# GeoIP lookup (simple version for tracker)
-geo_lookup() {
-    local ip="$1"
-    local cache_file="$STATS_DIR/geoip_cache"
-    if [ -f "$cache_file" ]; then
-        local escaped_ip=$(printf '%s' "$ip" | sed 's/[.]/\\./g')
-        local cached=$(grep "^${escaped_ip}|" "$cache_file" 2>/dev/null | head -1 | cut -d'|' -f2)
-        [ -n "$cached" ] && echo "$cached" && return
-    fi
-
-    local port=$((CONTROLPORT_BASE))
-    local result=$(controlport_query "$port" "GETINFO ip-to-country/$ip" 2>/dev/null)
-    local sed_safe_ip=$(printf '%s' "$ip" | sed 's/[.]/\\./g; s/[/]/\\//g')
-    local code=$(echo "$result" | sed -n "s/.*ip-to-country\/${sed_safe_ip}=\([a-z]*\).*/\1/p" | head -1 2>/dev/null)
-    local country=""
-
-    if [ -n "$code" ] && [ "$code" != "??" ]; then
-        country=$(country_code_to_name "$code")
-    fi
-
-    if [ -z "$country" ] && command -v geoiplookup &>/dev/null; then
-        country=$(geoiplookup "$ip" 2>/dev/null | awk -F: '/Country Edition/{gsub(/^ +/,"",$2); print $2}' | head -1 | sed 's/,.*//')
-    fi
-
-    [ -z "$country" ] && country="Unknown"
-
-    mkdir -p "$(dirname "$cache_file")"
-    [ ! -f "$cache_file" ] && ( umask 077; touch "$cache_file" )
-    echo "${ip}|${country}" >> "$cache_file"
-    cl=$(wc -l < "$cache_file" 2>/dev/null || echo "0")
-    [ "$cl" -gt 10000 ] && { tail -5000 "$cache_file" > "${cache_file}.tmp"; mv "${cache_file}.tmp" "$cache_file"; }
-
-    echo "$country"
-}
-
-# Track previous traffic totals per container for delta calculation
-declare -A prev_read prev_written
-
-# Determine relay type for each container
-get_relay_type_for() {
-    local idx=$1
-    local var="RELAY_TYPE_${idx}"
-    local val="${!var}"
-    if [ -n "$val" ]; then echo "$val"; else echo "${RELAY_TYPE:-bridge}"; fi
-}
-
-# Main tracker loop
+[ -f "$STATS_DIR/tracker_counters" ] && load_counters
+cycle=0
 while true; do
-    # Reload settings safely
-    if [ -f "$INSTALL_DIR/settings.conf" ]; then
-        if ! grep -vE '^\s*$|^\s*#|^[A-Za-z_][A-Za-z0-9_]*='\''[^'\'']*'\''$|^[A-Za-z_][A-Za-z0-9_]*=[0-9]+$|^[A-Za-z_][A-Za-z0-9_]*=(true|false)$' "$INSTALL_DIR/settings.conf" 2>/dev/null | grep -q .; then
-            source "$INSTALL_DIR/settings.conf"
-        fi
-    fi
-
-    # Collect data from all containers (unset first to clear stale keys)
-    unset country_up country_down 2>/dev/null
-    declare -A country_up country_down
-    snap_lines=""
-
-    for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-        port=$((CONTROLPORT_BASE + i - 1))
-        cname="torware"
-        [ "$i" -gt 1 ] && cname="torware-${i}"
-
-        # Check if running
-        docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$" || continue
-
-        rtype=$(get_relay_type_for $i)
-
-        if [ "$rtype" = "bridge" ]; then
-            # --- BRIDGE: Use Tor's native CLIENTS_SEEN for country data ---
-            # This is Tor's built-in GeoIP-resolved per-country client count
-            clients_seen=$(controlport_query "$port" "GETINFO status/clients-seen" 2>/dev/null)
-            country_summary=$(echo "$clients_seen" | sed -n 's/.*CountrySummary=\([^ \r]*\).*/\1/p' | head -1 2>/dev/null)
-
-            if [ -n "$country_summary" ]; then
-                # Parse cc=num,cc=num,...
-                IFS=',' read -ra cc_entries <<< "$country_summary"
-                for entry in "${cc_entries[@]}"; do
-                    cc=$(echo "$entry" | cut -d= -f1)
-                    num=$(echo "$entry" | cut -d= -f2)
-                    [ -z "$cc" ] || [ -z "$num" ] && continue
-                    country=$(country_code_to_name "$cc")
-                    snap_lines+="UP|${country}|${num}|bridge\n"
-                done
-            fi
-        else
-            # --- RELAY: Use orconn-status to get peer relay IPs, then GeoIP ---
-            orconn=$(controlport_query "$port" "GETINFO orconn-status" 2>/dev/null)
-            ips=$(echo "$orconn" | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' 2>/dev/null | awk -F. '{if($1<=255 && $2<=255 && $3<=255 && $4<=255) print}' | sort -u)
-
-            # Resolve all IPs once and cache country per IP for reuse in traffic distribution
-            unset _ip_country 2>/dev/null
-            declare -A _ip_country
-            if [ -n "$ips" ]; then
-                while read -r ip; do
-                    [ -z "$ip" ] && continue
-                    country=$(geo_lookup "$ip")
-                    _ip_country["$ip"]="$country"
-                    snap_lines+="UP|${country}|1|${ip}\n"
-
-                    if ! grep -qF "${country}|${ip}" "$STATS_DIR/cumulative_ips" 2>/dev/null; then
-                        echo "${country}|${ip}" >> "$STATS_DIR/cumulative_ips"
-                        # Cap cumulative_ips at 50000 lines
-                        ip_lines=$(wc -l < "$STATS_DIR/cumulative_ips" 2>/dev/null || echo 0)
-                        if [ "$ip_lines" -gt 50000 ]; then
-                            tail -25000 "$STATS_DIR/cumulative_ips" > "$STATS_DIR/cumulative_ips.tmp"
-                            mv "$STATS_DIR/cumulative_ips.tmp" "$STATS_DIR/cumulative_ips"
-                        fi
-                    fi
-                done <<< "$ips"
-            fi
-        fi
-
-        # Get traffic totals and compute deltas (works for all relay types)
-        traffic=$(controlport_query "$port" "GETINFO traffic/read" "GETINFO traffic/written" 2>/dev/null)
-        rb=$(echo "$traffic" | sed -n 's/.*traffic\/read=\([0-9]*\).*/\1/p' | head -1)
-        wb=$(echo "$traffic" | sed -n 's/.*traffic\/written=\([0-9]*\).*/\1/p' | head -1)
-        [ -z "$rb" ] && rb=0
-        [ -z "$wb" ] && wb=0
-
-        # Compute deltas from previous reading (fixes double-counting)
-        p_rb=${prev_read[$i]:-0}
-        p_wb=${prev_written[$i]:-0}
-        delta_rb=$((rb - p_rb))
-        delta_wb=$((wb - p_wb))
-        # Handle container restart (counter reset)
-        [ "$delta_rb" -lt 0 ] && delta_rb=$rb
-        [ "$delta_wb" -lt 0 ] && delta_wb=$wb
-        prev_read[$i]=$rb
-        prev_written[$i]=$wb
-
-        if [ "$rtype" = "bridge" ]; then
-            # For bridges, distribute traffic evenly across seen countries
-            if [ -n "$country_summary" ]; then
-                total_clients=0
-                IFS=',' read -ra cc_entries <<< "$country_summary"
-                for entry in "${cc_entries[@]}"; do
-                    num=$(echo "$entry" | cut -d= -f2)
-                    total_clients=$((total_clients + ${num:-0}))
-                done
-                [ "$total_clients" -eq 0 ] && total_clients=1
-                for entry in "${cc_entries[@]}"; do
-                    cc=$(echo "$entry" | cut -d= -f1)
-                    num=$(echo "$entry" | cut -d= -f2)
-                    [ -z "$cc" ] || [ -z "$num" ] && continue
-                    country=$(country_code_to_name "$cc")
-                    frac_up=$((delta_wb * num / total_clients))
-                    frac_down=$((delta_rb * num / total_clients))
-                    country_up["$country"]=$(( ${country_up["$country"]:-0} + frac_up ))
-                    country_down["$country"]=$(( ${country_down["$country"]:-0} + frac_down ))
-                done
-            fi
-        else
-            # For relays, distribute delta traffic using cached country lookups (no repeat geo_lookup)
-            ip_count=${#_ip_country[@]}
-            [ "$ip_count" -eq 0 ] && ip_count=1
-            per_ip_up=$((delta_wb / ip_count))
-            per_ip_down=$((delta_rb / ip_count))
-
-            for ip in "${!_ip_country[@]}"; do
-                country="${_ip_country[$ip]}"
-                country_up["$country"]=$(( ${country_up["$country"]:-0} + per_ip_up ))
-                country_down["$country"]=$(( ${country_down["$country"]:-0} + per_ip_down ))
-            done
-            unset _ip_country
-        fi
-    done
-
-    # Write tracker snapshot atomically (last 15s window)
-    if [ -n "$snap_lines" ]; then
-        printf '%b' "$snap_lines" > "$STATS_DIR/tracker_snapshot.tmp.$$"
-        mv "$STATS_DIR/tracker_snapshot.tmp.$$" "$STATS_DIR/tracker_snapshot"
-    fi
-
-    # Merge into cumulative_data (country|from_bytes|to_bytes)
-    if [ ${#country_up[@]} -gt 0 ] || [ ${#country_down[@]} -gt 0 ]; then
-        tmp_cum="$STATS_DIR/cumulative_data.tmp.$$"
-
-        unset cum_down cum_up 2>/dev/null
-        declare -A cum_down cum_up
-        if [ -f "$STATS_DIR/cumulative_data" ]; then
-            while IFS='|' read -r co dl ul; do
-                [ -z "$co" ] && continue
-                cum_down["$co"]=$((${cum_down["$co"]:-0} + ${dl:-0}))
-                cum_up["$co"]=$((${cum_up["$co"]:-0} + ${ul:-0}))
-            done < "$STATS_DIR/cumulative_data"
-        fi
-
-        for co in "${!country_down[@]}"; do
-            cum_down["$co"]=$((${cum_down["$co"]:-0} + ${country_down["$co"]:-0}))
-        done
-        for co in "${!country_up[@]}"; do
-            cum_up["$co"]=$((${cum_up["$co"]:-0} + ${country_up["$co"]:-0}))
-        done
-
-        > "$tmp_cum"
-        for co in $(echo "${!cum_down[@]} ${!cum_up[@]}" | tr ' ' '\n' | sort -u); do
-            echo "${co}|${cum_down["$co"]:-0}|${cum_up["$co"]:-0}" >> "$tmp_cum"
-        done
-        mv "$tmp_cum" "$STATS_DIR/cumulative_data"
-
-        unset cum_down cum_up
-    fi
-
-    unset country_up country_down
-
-    # Uptime tracking
-    running=0
-    for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-        cname="torware"
-        [ "$i" -gt 1 ] && cname="torware-${i}"
-        docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$" && running=$((running + 1))
-    done
-    echo "$(date +%s)|${running}" >> "$STATS_DIR/uptime_log"
-
-    # Rotate uptime log: trim at 10080 entries (~7 days at 15s intervals), keep 7200 (~5 days)
-    ul_lines=$(wc -l < "$STATS_DIR/uptime_log" 2>/dev/null || echo "0")
-    if [ "$ul_lines" -gt 10080 ]; then
-        tail -7200 "$STATS_DIR/uptime_log" > "$STATS_DIR/uptime_log.tmp"
-        mv "$STATS_DIR/uptime_log.tmp" "$STATS_DIR/uptime_log"
-    fi
-
-    sleep 15
+    # On an unreadable file the last good settings stay in use
+    load_settings
+    track_once
+    [ $((cycle % 2)) -eq 0 ] && track_uptime
+    [ $((cycle % 30)) -eq 29 ] && update_address
+    cycle=$((cycle + 1))
+    sleep 30
 done
+# End of script
 TRACKER_EOF
-
-    # Replace placeholders (portable sed without -i)
-    # Escape & and \ for sed replacement; use # as delimiter (safe for paths)
-    local escaped_dir=$(printf '%s\n' "$INSTALL_DIR" | sed 's/[&\\]/\\&/g')
-    sed "s#REPLACE_INSTALL_DIR#${escaped_dir}#g" "$INSTALL_DIR/torware-tracker.sh" > "$INSTALL_DIR/torware-tracker.sh.tmp" && mv "$INSTALL_DIR/torware-tracker.sh.tmp" "$INSTALL_DIR/torware-tracker.sh"
-    sed "s#REPLACE_CONTROLPORT_BASE#$CONTROLPORT_BASE#g" "$INSTALL_DIR/torware-tracker.sh" > "$INSTALL_DIR/torware-tracker.sh.tmp" && mv "$INSTALL_DIR/torware-tracker.sh.tmp" "$INSTALL_DIR/torware-tracker.sh"
-    sed "s#REPLACE_CONTAINER_COUNT#${CONTAINER_COUNT:-1}#g" "$INSTALL_DIR/torware-tracker.sh" > "$INSTALL_DIR/torware-tracker.sh.tmp" && mv "$INSTALL_DIR/torware-tracker.sh.tmp" "$INSTALL_DIR/torware-tracker.sh"
-
-    chmod +x "$INSTALL_DIR/torware-tracker.sh"
+    } | install_generated_script "$INSTALL_DIR/torware-tracker.sh"
 }
 
-setup_tracker_service() {
-    regenerate_tracker_script
-
-    # Detect systemd if not already set
-    if [ -z "$HAS_SYSTEMD" ]; then
-        if command -v systemctl &>/dev/null && [ -d /run/systemd/system ]; then
-            HAS_SYSTEMD=true
-        else
-            HAS_SYSTEMD=false
-        fi
-    fi
-
-    if [ "$HAS_SYSTEMD" = "true" ]; then
-        cat > /etc/systemd/system/torware-tracker.service << EOF
+# Install and (re)start a background service for a generated script
+start_service_script() {
+    local name="$1" description="$2"
+    local script="$INSTALL_DIR/${name}.sh"
+    if has_systemd; then
+        # Wants, not Requires: it must come back by itself after a Docker upgrade
+        cat > "/etc/systemd/system/${name}.service" << EOF
 [Unit]
-Description=Torware Traffic Tracker
-After=network.target docker.service
-Requires=docker.service
-StartLimitIntervalSec=300
-StartLimitBurst=5
+Description=${description}
+Wants=docker.service network-online.target
+After=docker.service network-online.target
 
 [Service]
 Type=simple
-ExecStart=/bin/bash "${INSTALL_DIR}/torware-tracker.sh"
+ExecStart=/bin/bash "${script}"
 Restart=on-failure
-RestartSec=5
+RestartSec=30
 
 [Install]
 WantedBy=multi-user.target
 EOF
-
         systemctl daemon-reload 2>/dev/null || true
-        systemctl enable torware-tracker.service 2>/dev/null || true
-        systemctl start torware-tracker.service 2>/dev/null || true
+        systemctl enable "${name}.service" &>/dev/null || true
+        systemctl restart "${name}.service" 2>/dev/null || true
+        sleep 1
+        systemctl is-active "${name}.service" &>/dev/null
+    else
+        stop_service_script "$name"
+        setsid nohup bash "$script" >/dev/null 2>&1 < /dev/null &
+        sleep 1
+        pgrep -f "bash ${script}" &>/dev/null
+    fi
+}
+
+stop_service_script() {
+    if has_systemd; then
+        systemctl stop "$1.service" 2>/dev/null || true
+    fi
+    pkill -f "bash ${INSTALL_DIR}/$1.sh" 2>/dev/null || true
+}
+
+setup_tracker_service() {
+    regenerate_tracker_script || return 1
+    if start_service_script torware-tracker "Torware Traffic Tracker"; then
         log_success "Tracker service started"
     else
-        log_warn "Tracker service requires systemd. Run manually: bash $INSTALL_DIR/torware-tracker.sh &"
+        log_warn "Tracker service did not start. Statistics by country and over time will be missing."
+        return 1
     fi
 }
 
 stop_tracker_service() {
-    if [ "$HAS_SYSTEMD" = "true" ]; then
-        systemctl stop torware-tracker.service 2>/dev/null || true
+    stop_service_script torware-tracker
+}
+
+# Without systemd nothing starts the background scripts at boot, so "torware start" does
+start_background_scripts() {
+    has_systemd && return 0
+    [ -f "$INSTALL_DIR/torware-tracker.sh" ] && start_service_script torware-tracker
+    [ "$TELEGRAM_ENABLED" = "true" ] && [ -f "$INSTALL_DIR/torware-telegram.sh" ] && start_service_script torware-telegram
+    return 0
+}
+
+#═══════════════════════════════════════════════════════════════════════
+# Bandwidth History & Graphs
+#═══════════════════════════════════════════════════════════════════════
+
+# Share of the last $1 seconds in which something was running
+calc_uptime_pct() {
+    # There is a line about every minute. Longer gaps mean that this machine was off.
+    awk -F'|' -v now="$(date +%s)" -v len="${1:-86400}" '
+        function add(until) { if (up) { d = until - last; s += (d > 180) ? 60 : d } }
+        BEGIN { from = now - len }
+        $1 !~ /^[0-9]+$/ { next }
+        $1 < from { seen = 1; next }
+        { if (!n++) start = seen ? from : $1; else add($1); last = $1; up = ($2 > 0) }
+        END { if (n) add(now); if (now > start && n) { p = s * 100 / (now - start); printf "%.1f", (p > 100 ? 100 : p) } else print (up ? 100 : 0) }
+    ' "$STATS_DIR/uptime_log" 2>/dev/null || echo 0
+}
+
+# Bar graph of "label|value" lines from stdin
+draw_ascii_graph() {
+    local title="$1" width="$2" data max label value
+    data=$(cat)
+    max=$(echo "$data" | awk -F'|' '$2+0 > m {m=$2+0} END {printf "%.0f", m}')
+    echo -e "  ${BOLD}${title}${NC}"
+    while IFS='|' read -r label value; do
+        echo -e "  ${label} │${GREEN}$(bar $(( max > 0 ? value * width / max : 0 )) "$width")${NC}│ $(format_bytes "$value")"
+    done <<< "$data"
+    echo ""
+}
+
+show_bandwidth_graphs() {
+    load_settings || return 1
+    local history_file="$STATS_DIR/bandwidth_history"
+
+    if [ ! -s "$history_file" ]; then
+        echo -e "  ${YELLOW}No bandwidth history available yet.${NC}"
+        echo -e "  ${DIM}The tracker records it from the first traffic on. Check back later.${NC}"
+        return 0
     fi
-    pkill -f "torware-tracker.sh" 2>/dev/null || true
+
+    echo ""
+    echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}"
+    echo -e "${CYAN}              📊 BANDWIDTH GRAPHS (Last 24h)                   ${NC}"
+    echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}"
+    echo ""
+
+    # Every hour of the last day, also those without traffic
+    local now=$(( $(date +%s) / 3600 )) h down="" up="" label values
+    for h in $(seq $((now - 23)) "$now"); do
+        label=$(date -d "@$((h * 3600))" '+%H:%M' 2>/dev/null || date -r $((h * 3600)) '+%H:%M' 2>/dev/null)
+        values=$(awk -F'|' -v h="$h" '$1 == h {i=$2; o=$3} END {printf "%.0f|%.0f", i, o}' "$history_file")
+        down+="${label}|${values%|*}"$'\n'
+        up+="${label}|${values#*|}"$'\n'
+    done
+    printf '%s' "$down" | draw_ascii_graph "Download Traffic (hourly)" 35
+    printf '%s' "$up" | draw_ascii_graph "Upload Traffic (hourly)" 35
+
+    local total_down total_up
+    total_down=$(printf '%s' "$down" | awk -F'|' '{s+=$2} END {printf "%.0f", s}')
+    total_up=$(printf '%s' "$up" | awk -F'|' '{s+=$2} END {printf "%.0f", s}')
+    echo -e "  ${BOLD}24h Summary:${NC}"
+    echo -e "    Download: ${GREEN}$(format_bytes $total_down)${NC}"
+    echo -e "    Upload:   ${GREEN}$(format_bytes $total_up)${NC}"
+    echo -e "    Total:    ${GREEN}$(format_bytes $((total_down + total_up)))${NC}"
+    if [ -s "$STATS_DIR/traffic_totals" ]; then
+        local all_in all_out
+        IFS='|' read -r all_in all_out < "$STATS_DIR/traffic_totals"
+        echo -e "    All time: ${GREEN}$(format_bytes $((all_in + all_out)))${NC}"
+    fi
+    echo ""
 }
 
 #═══════════════════════════════════════════════════════════════════════
 # Telegram Integration (Phase 4)
 #═══════════════════════════════════════════════════════════════════════
 
-telegram_send_message() {
-    local msg="$1"
-    local token="${TELEGRAM_BOT_TOKEN}"
-    local chat_id="${TELEGRAM_CHAT_ID}"
-
-    { [ -z "$token" ] || [ -z "$chat_id" ]; } && return 1
-
-    # Add server label + IP header
-    local label="${TELEGRAM_SERVER_LABEL:-Torware}"
-    local ip
-    ip=$(curl -s --max-time 3 https://api.ipify.org 2>/dev/null \
-        || curl -s --max-time 3 https://ifconfig.me 2>/dev/null \
-        || echo "")
-    local escaped_label=$(escape_md "$label")
-    local header
-    if [ -n "$ip" ]; then
-        header="[${escaped_label} | ${ip}]"
-    else
-        header="[${escaped_label}]"
-    fi
-
-    local full_msg="${header} ${msg}"
-
-    # Use curl config file to avoid leaking token in process list
-    local _curl_cfg
-    _curl_cfg=$(mktemp "${TMPDIR:-/tmp}/.tg_curl.XXXXXX") || return 1
-    chmod 600 "$_curl_cfg"
-    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" > "$_curl_cfg"
-    local response
-    response=$(curl -s --max-time 10 --max-filesize 1048576 -X POST \
-        -K "$_curl_cfg" \
-        --data-urlencode "chat_id=${chat_id}" \
-        --data-urlencode "text=${full_msg}" \
-        --data-urlencode "parse_mode=Markdown" \
-        2>/dev/null)
-    local rc=$?
-    rm -f "$_curl_cfg"
-    [ $rc -ne 0 ] && return 1
-    echo "$response" | grep -q '"ok":true' && return 0
-    return 1
+# Call a Bot API method and print the reply. The token goes through a private file,
+# not the command line, where every user of the machine could read it.
+telegram_api() {
+    local method="$1"
+    shift
+    [ -n "$TELEGRAM_BOT_TOKEN" ] || return 1
+    # The address has the token in it: not on the command line, where every user can
+    # see it, and not in a file, which would stay behind if this process is stopped
+    curl -s --connect-timeout 10 --max-time 20 --max-filesize 10485760 \
+        -K <(printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$TELEGRAM_BOT_TOKEN" "$method") "$@" 2>/dev/null
 }
 
-telegram_send_photo_message() {
-    local photo_url="$1"
-    local caption="${2:-}"
-    local token="${TELEGRAM_BOT_TOKEN}"
-    local chat_id="${TELEGRAM_CHAT_ID}"
-    { [ -z "$token" ] || [ -z "$chat_id" ]; } && return 1
-    local label="${TELEGRAM_SERVER_LABEL:-Torware}"
-    if [ -n "$caption" ]; then
-        caption="[${label}] ${caption}"
-    fi
-    local _cfg
-    _cfg=$(mktemp "${TMPDIR:-/tmp}/.tg_curl.XXXXXX") || return 1
-    chmod 600 "$_cfg"
-    printf 'url = "https://api.telegram.org/bot%s/sendPhoto"\n' "$token" > "$_cfg"
-    curl -s --max-time 15 --max-filesize 10485760 -X POST \
-        -K "$_cfg" \
-        --data-urlencode "chat_id=${chat_id}" \
-        --data-urlencode "photo=${photo_url}" \
-        --data-urlencode "caption=${caption}" \
-        --data-urlencode "parse_mode=Markdown" \
-        >/dev/null 2>&1
-    local rc=$?
-    rm -f "$_cfg"
-    return $rc
+telegram_send_message() {
+    { [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; } && return 1
+    local label response text
+    label=$(escape_md "${TELEGRAM_SERVER_LABEL:-$(hostname 2>/dev/null || echo Torware)}")
+    load_public_ip
+    # The backslash keeps Telegram from reading "[...]" as the start of a link
+    text="\\[${label}${_PUBLIC_IP:+ | ${_PUBLIC_IP}}] $1"
+    # Telegram refuses more than 4096 characters
+    [ ${#text} -le 4096 ] || text="${text:0:4090}..."
+
+    # Text over stdin: it can have the MTProxy secret in it
+    response=$(printf '%s' "$text" | telegram_api sendMessage \
+        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+        --data-urlencode "text@-" \
+        --data-urlencode "parse_mode=Markdown") || return 1
+    [[ "$response" == *'"ok":true'* ]] && return 0
+    # Broken formatting must not swallow an alert: send it as plain text
+    [[ "$response" == *"can't parse entities"* ]] || return 1
+    response=$(printf '%s' "${text//\\/}" | telegram_api sendMessage \
+        --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+        --data-urlencode "text@-") || return 1
+    [[ "$response" == *'"ok":true'* ]]
+}
+
+telegram_send_photo_file() {
+    local response
+    response=$(telegram_api sendPhoto \
+        --form-string "chat_id=${TELEGRAM_CHAT_ID}" \
+        --form-string "caption=$2" \
+        -F "photo=@$1;type=image/png") || return 1
+    [[ "$response" == *'"ok":true'* ]]
 }
 
 telegram_notify_mtproxy_started() {
-    local token="${TELEGRAM_BOT_TOKEN}"
-    local chat_id="${TELEGRAM_CHAT_ID}"
-    { [ -z "$token" ] || [ -z "$chat_id" ]; } && return 0
+    { [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; } && return 0
     [ "$TELEGRAM_ENABLED" != "true" ] && return 0
     [ "$MTPROXY_ENABLED" != "true" ] && return 0
+    [ -n "$MTPROXY_SECRET" ] || return 1
+    load_public_ip || return 1
 
-    local server_ip
-    server_ip=$(get_public_ip)
-    [ -z "$server_ip" ] && return 1
+    # No tg://proxy or t.me/proxy link in the text: Telegram bans bots that send them.
+    # The QR code is made here. An online QR service would learn the proxy and its secret.
+    local qr_file="" hint="Install qrencode on the server to get a QR code too." rc=0
+    if command -v qrencode &>/dev/null && qr_file=$(mktemp "${TMPDIR:-/tmp}/.tg_qr.XXXXXX"); then
+        if printf '%s' "$(get_mtproxy_link_https "$_PUBLIC_IP")" | qrencode -t PNG -s 8 -o "$qr_file" 2>/dev/null; then
+            hint="Or scan the QR code in the next message."
+        else
+            rm -f "$qr_file"
+            qr_file=""
+        fi
+    fi
 
-    local port="${MTPROXY_PORT:-8443}"
-    local secret="$MTPROXY_SECRET"
-    [ -z "$secret" ] && return 1
+    telegram_send_message "📱 *MTProxy is running*
 
-    local https_link="https://t.me/proxy?server=${server_ip}&port=${port}&secret=${secret}"
-    local tg_link="tg://proxy?server=${server_ip}&port=${port}&secret=${secret}"
+Server: \`${_PUBLIC_IP}\`
+Port: \`${MTPROXY_PORT}\`
+Secret: \`${MTPROXY_SECRET}\`
 
-    local encoded_link
-    encoded_link=$(printf '%s' "$https_link" | sed 's/&/%26/g; s/?/%3F/g; s/=/%3D/g; s/:/%3A/g; s|/|%2F|g')
-    local qr_url="https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encoded_link}"
+In Telegram: Settings → Data and Storage → Proxy → Add Proxy → MTProto. ${hint}" || rc=1
 
-    local message="📱 *MTProxy Started*
-
-🔗 *Proxy Link (tap to add):*
-\`${tg_link}\`
-
-🌐 *Web Link:*
-${https_link}
-
-📊 Port: ${port} | Domain: ${MTPROXY_DOMAIN}
-
-_Share the QR code below with users who need access._"
-
-    telegram_send_message "$message"
-    telegram_send_photo_message "$qr_url" "📱 *MTProxy QR Code* — Scan in Telegram to connect"
+    if [ -n "$qr_file" ]; then
+        [ "$rc" -ne 0 ] || telegram_send_photo_file "$qr_file" "📱 MTProxy QR code: scan it with the camera of the phone" || rc=1
+        rm -f "$qr_file"
+    fi
+    return $rc
 }
 
+# Find who wrote to the bot last. Sets TELEGRAM_CHAT_ID and _TG_CHAT_NAME.
 telegram_get_chat_id() {
-    local token="${TELEGRAM_BOT_TOKEN}"
-    [ -z "$token" ] && return 1
-    local _curl_cfg
-    _curl_cfg=$(mktemp "${TMPDIR:-/tmp}/.tg_curl.XXXXXX") || return 1
-    chmod 600 "$_curl_cfg"
-    printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$token" > "$_curl_cfg"
-    local response
-    response=$(curl -s --max-time 10 --max-filesize 1048576 -K "$_curl_cfg" 2>/dev/null)
-    rm -f "$_curl_cfg"
-    [ -z "$response" ] && return 1
-    echo "$response" | grep -q '"ok":true' || return 1
+    local response found=""
+    response=$(telegram_api getUpdates) || return 1
+    [[ "$response" == *'"ok":true'* ]] || return 1
 
-    local chat_id=""
     if command -v python3 &>/dev/null; then
-        chat_id=$(python3 -c "
-import json,sys
+        found=$(python3 -c '
+import json, sys
 try:
-    d=json.loads(sys.stdin.read())
-    for u in reversed(d.get('result',[])):
-        if 'message' in u:
-            print(u['message']['chat']['id']); break
-        elif 'my_chat_member' in u:
-            print(u['my_chat_member']['chat']['id']); break
-except: pass
-" <<< "$response" 2>/dev/null)
+    for u in reversed(json.load(sys.stdin).get("result", [])):
+        chat = (u.get("message") or u.get("my_chat_member") or {}).get("chat")
+        if chat:
+            name = chat.get("title") or " ".join(filter(None, [chat.get("first_name"), chat.get("last_name")]))
+            if chat.get("username"): name += " @" + chat["username"]
+            print(chat["id"], "".join(c for c in name if c.isprintable())[:60])
+            break
+except Exception: pass
+' <<< "$response" 2>/dev/null)
     fi
-    # Fallback: POSIX-compatible grep extraction
-    if [ -z "$chat_id" ]; then
-        chat_id=$(echo "$response" | grep -o '"chat"[[:space:]]*:[[:space:]]*{[[:space:]]*"id"[[:space:]]*:[[:space:]]*-*[0-9]*' | grep -o -- '-*[0-9]*$' | tail -1 2>/dev/null)
+    # Fallback: grep extraction
+    if [ -z "$found" ]; then
+        found=$(echo "$response" | grep -oE '"chat"[[:space:]]*:[[:space:]]*\{[[:space:]]*"id"[[:space:]]*:[[:space:]]*-?[0-9]+' | grep -oE -- '-?[0-9]+$' | tail -1)
     fi
-    if [ -n "$chat_id" ]; then
-        if ! echo "$chat_id" | grep -qE '^-?[0-9]+$'; then
-            return 1
-        fi
-        TELEGRAM_CHAT_ID="$chat_id"
-        return 0
-    fi
-    return 1
+    [[ "$found" =~ ^(-?[0-9]+)\ ?(.*)$ ]] || return 1
+    TELEGRAM_CHAT_ID="${BASH_REMATCH[1]}"
+    _TG_CHAT_NAME="${BASH_REMATCH[2]}"
 }
 
 telegram_test_message() {
-    local interval_label="${TELEGRAM_INTERVAL:-6}"
-    local container_count="${CONTAINER_COUNT:-1}"
+    telegram_send_message "✅ *Torware Monitor Connected!*
 
-    local report=$(telegram_build_report_text)
+🧅 This server helps people in censored regions reach the open internet.
 
-    local message="✅ *Torware Monitor Connected!*
-
-🧅 *What is Torware?*
-You are running a Tor relay node helping people in censored regions access the open internet.
-
-📬 *What this bot sends every ${interval_label}h:*
-Container status, uptime, circuits, CPU/RAM, data cap & fingerprints.
+📬 *What this bot sends every ${TELEGRAM_INTERVAL:-6}h:*
+Container status, uptime, circuits, CPU/RAM, traffic and fingerprints.
 
 ⚠️ *Alerts:*
-High CPU, high RAM, all containers down, or zero connections 2+ hours.
+High CPU, high RAM, all containers down, or no connections for 2+ hours.
 
-━━━━━━━━━━━━━━━━━━━━
-🎮 *Available Commands:*
-━━━━━━━━━━━━━━━━━━━━
-/tor\_status — Full status report
-/tor\_peers — Current connections
-/tor\_uptime — Container uptime
-/tor\_containers — Container list
-/tor\_snowflake — Snowflake proxy details
-/tor\_start\_N / /tor\_stop\_N / /tor\_restart\_N
-/tor\_help — Show all commands
+🎮 Send /tor\_help to see all commands.
 
-${report}"
-
-    telegram_send_message "$message"
+$(telegram_build_report_text)"
 }
 
 telegram_build_report_text() {
-    load_settings
-    local count=${CONTAINER_COUNT:-1}
-    local report="📊 *Torware Status Report*"
-    report+=$'\n'
-    report+="🕐 $(date '+%Y-%m-%d %H:%M %Z')"
-    report+=$'\n'
+    local report="📊 *Torware Status Report*"$'\n'
+    report+="🕐 $(date '+%Y-%m-%d %H:%M %Z')"$'\n'
 
-    # Container status & uptime
-    local running=0
+    local i cname rb wb n running=0 uptime=0 up fps="" total_containers=0 name
     local total_read=0 total_written=0 total_circuits=0 total_conns=0
-    local earliest_start=""
-
-    for i in $(seq 1 $count); do
-        local cname=$(get_container_name $i)
-        if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
-            running=$((running + 1))
-            local started=$(docker inspect --format='{{.State.StartedAt}}' "$cname" 2>/dev/null | cut -d'.' -f1)
-            if [ -n "$started" ]; then
-                local se=$(date -d "$started" +%s 2>/dev/null || echo 0)
-                if [ -z "$earliest_start" ] || [ "$se" -lt "$earliest_start" ] 2>/dev/null; then
-                    earliest_start=$se
-                fi
-            fi
-            local traffic=$(get_tor_traffic $i)
-            local rb=$(echo "$traffic" | awk '{print $1}'); rb=${rb:-0}
-            local wb=$(echo "$traffic" | awk '{print $2}'); wb=${wb:-0}
-            total_read=$((total_read + rb))
-            total_written=$((total_written + wb))
-            local circ=$(get_tor_circuits $i); circ=${circ//[^0-9]/}; circ=${circ:-0}
-            total_circuits=$((total_circuits + circ))
-            local conn=$(get_tor_connections $i); conn=${conn//[^0-9]/}; conn=${conn:-0}
-            total_conns=$((total_conns + conn))
-        fi
+    for i in $(relay_ids); do
+        total_containers=$((total_containers + 1))
+        cname=$(get_container_name $i)
+        container_running "$cname" || continue
+        running=$((running + 1))
+        up=$(get_container_uptime_secs "$cname")
+        [ "$up" -gt "$uptime" ] && uptime=$up
+        read -r rb wb <<< "$(get_tor_traffic $i)"
+        total_read=$((total_read + rb))
+        total_written=$((total_written + wb))
+        total_circuits=$((total_circuits + $(get_tor_circuits $i)))
+        total_conns=$((total_conns + $(get_tor_connections $i)))
+        n=$(get_tor_fingerprint $i 2>/dev/null)
+        name="C${i} \\[$(get_container_relay_type $i)]"
+        [ "$i" = "webtunnel" ] && name="WebTunnel"
+        [ -n "$n" ] && fps+="🆔 ${name}: \`${n}\`"$'\n'
     done
 
-    # Include snowflake in totals
-    local total_containers=$count
-    local total_running=$running
+    local proxies="" sf_conns sf_in sf_out ub_live ub_total mtp_in mtp_out
     if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
-        total_containers=$((total_containers + 1))
-        if is_snowflake_running 2>/dev/null; then
-            total_running=$((total_running + 1))
-            local sf_stats=$(get_snowflake_stats 2>/dev/null)
-            local sf_in=$(echo "$sf_stats" | awk '{print $2}'); sf_in=${sf_in:-0}
-            local sf_out=$(echo "$sf_stats" | awk '{print $3}'); sf_out=${sf_out:-0}
+        total_containers=$((total_containers + ${SNOWFLAKE_COUNT:-1}))
+        n=$(count_snowflake_running)
+        running=$((running + n))
+        if [ "$n" -gt 0 ]; then
+            read -r sf_conns sf_in sf_out <<< "$(get_snowflake_stats)"
             total_read=$((total_read + sf_in))
             total_written=$((total_written + sf_out))
+            proxies+="❄ Snowflake: ${sf_conns} connections, $(format_bytes $((sf_in + sf_out)))"$'\n'
+        else
+            proxies+="❄ Snowflake: 🔴 stopped"$'\n'
         fi
     fi
-
-    # Include unbounded in totals
-    if [ "${UNBOUNDED_ENABLED:-false}" = "true" ]; then
+    if [ "$UNBOUNDED_ENABLED" = "true" ]; then
         total_containers=$((total_containers + 1))
-        if is_unbounded_running 2>/dev/null; then
-            total_running=$((total_running + 1))
-            # Unbounded traffic not measurable (--network host), skip traffic totals
-        fi
-    fi
-
-    # Uptime from earliest container
-    if [ -n "$earliest_start" ] && [ "$earliest_start" -gt 0 ] 2>/dev/null; then
-        local now=$(date +%s)
-        local up=$((now - earliest_start))
-        local days=$((up / 86400)) hours=$(( (up % 86400) / 3600 )) mins=$(( (up % 3600) / 60 ))
-        if [ "$days" -gt 0 ]; then
-            report+="⏱ Uptime: ${days}d ${hours}h ${mins}m"
+        if is_unbounded_running; then
+            running=$((running + 1))
+            # Unbounded does not report traffic
+            read -r ub_live ub_total <<< "$(get_unbounded_stats)"
+            proxies+="🌐 Unbounded: ${ub_live} live, ${ub_total} served"$'\n'
         else
-            report+="⏱ Uptime: ${hours}h ${mins}m"
+            proxies+="🌐 Unbounded: 🔴 stopped"$'\n'
         fi
-        report+=$'\n'
     fi
-
-    report+="📦 Containers: ${total_running}/${total_containers} running"
-    report+=$'\n'
-    report+="🔗 Circuits: ${total_circuits} | Connections: ${total_conns}"
-    report+=$'\n'
-    report+="📊 Traffic: ↓ $(format_bytes $total_read) ↑ $(format_bytes $total_written)"
-    report+=$'\n'
-
-    # CPU / RAM (system-wide)
-    local stats=$(get_container_stats 2>/dev/null)
-    if [ -n "$stats" ]; then
-        local raw_cpu=$(echo "$stats" | awk '{print $1}')
-        local cores=$(get_cpu_cores)
-        local cpu=$(awk "BEGIN {printf \"%.1f%%\", ${raw_cpu%\%} / $cores}" 2>/dev/null || echo "$raw_cpu")
-        local sys_ram=""
-        if command -v free &>/dev/null; then
-            local free_out=$(free -m 2>/dev/null)
-            local ram_used=$(echo "$free_out" | awk '/^Mem:/{if ($3>=1024) printf "%.1fGiB",$3/1024; else printf "%dMiB",$3}')
-            local ram_total=$(echo "$free_out" | awk '/^Mem:/{if ($2>=1024) printf "%.1fGiB",$2/1024; else printf "%dMiB",$2}')
-            sys_ram="${ram_used} / ${ram_total}"
-        fi
-        if [ -n "$sys_ram" ]; then
-            report+="🖥 CPU: ${cpu} | RAM: ${sys_ram}"
+    if [ "$MTPROXY_ENABLED" = "true" ]; then
+        total_containers=$((total_containers + 1))
+        if is_mtproxy_running; then
+            running=$((running + 1))
+            read -r mtp_in mtp_out <<< "$(get_mtproxy_stats)"
+            total_read=$((total_read + mtp_in))
+            total_written=$((total_written + mtp_out))
+            proxies+="📱 MTProxy: $(format_bytes $((mtp_in + mtp_out)))"$'\n'
         else
-            local ram=$(echo "$stats" | awk '{print $2, $3, $4}')
-            report+="🖥 CPU: ${cpu} | RAM: ${ram}"
+            proxies+="📱 MTProxy: 🔴 stopped"$'\n'
         fi
-        report+=$'\n'
     fi
 
-    # Fingerprints
-    for i in $(seq 1 $count); do
-        local cname=$(get_container_name $i)
-        if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
-            local fp=$(get_tor_fingerprint $i 2>/dev/null)
-            if [ -n "$fp" ]; then
-                local rtype=$(get_container_relay_type $i)
-                report+="🆔 C${i} [${rtype}]: ${fp}"
-                report+=$'\n'
-            fi
-        fi
-    done
+    [ "$uptime" -gt 0 ] && report+="⏱ Uptime: $(format_duration $uptime)"$'\n'
+    report+="📦 Containers: ${running}/${total_containers} running"$'\n'
+    [ -n "$(relay_ids)" ] && report+="🔗 Circuits: ${total_circuits} | Connections: ${total_conns}"$'\n'
+    report+="📊 Traffic: ↓ $(format_bytes $total_read) ↑ $(format_bytes $total_written)"$'\n'
+    report+="$proxies"
+    [ -s "$STATS_DIR/uptime_log" ] && report+="📈 Availability: $(calc_uptime_pct 86400)% (24h)"$'\n'
 
-    # Snowflake details
-    if [ "$SNOWFLAKE_ENABLED" = "true" ] && is_snowflake_running 2>/dev/null; then
-        local sf_stats=$(get_snowflake_stats 2>/dev/null)
-        local sf_conns=$(echo "$sf_stats" | awk '{print $1}'); sf_conns=${sf_conns:-0}
-        local sf_in=$(echo "$sf_stats" | awk '{print $2}'); sf_in=${sf_in:-0}
-        local sf_out=$(echo "$sf_stats" | awk '{print $3}'); sf_out=${sf_out:-0}
-        local sf_total=$((sf_in + sf_out))
-        report+="❄ Snowflake: ${sf_conns} conns | $(format_bytes $sf_total) transferred"
-        report+=$'\n'
-    fi
-
-    echo "$report"
+    # Our CPU share of the whole machine, and RAM of the machine
+    local cpu ram
+    cpu=$(get_container_stats 2>/dev/null | awk -v c="$(get_cpu_cores)" '{printf "%.1f%%", $1 / c}')
+    ram=$(awk 'function show(k) { return k >= 1048576 ? sprintf("%.1fGiB", k/1048576) : sprintf("%.0fMiB", k/1024) }
+        /^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if (t) print show(t-a) " / " show(t)}' /proc/meminfo 2>/dev/null)
+    report+="🖥 CPU: ${cpu:-?} | RAM: ${ram:-?}"$'\n'
+    printf '%s' "${report}${fps}"
 }
 
-telegram_build_report() {
-    local msg=$(telegram_build_report_text)
-    telegram_send_message "$msg"
+set_telegram_start_hour() {
+    [[ "$1" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$1))" -le 23 ] || return 1
+    TELEGRAM_START_HOUR=$((10#$1))
 }
 
 telegram_setup_wizard() {
-    # Save and restore variables on Ctrl+C
-    local _saved_token="$TELEGRAM_BOT_TOKEN"
-    local _saved_chatid="$TELEGRAM_CHAT_ID"
-    local _saved_interval="$TELEGRAM_INTERVAL"
-    local _saved_enabled="$TELEGRAM_ENABLED"
-    local _saved_starthour="$TELEGRAM_START_HOUR"
-    local _saved_label="$TELEGRAM_SERVER_LABEL"
-    local _saved_alerts="$TELEGRAM_ALERTS_ENABLED"
-    local _saved_daily="$TELEGRAM_DAILY_SUMMARY"
-    local _saved_weekly="$TELEGRAM_WEEKLY_SUMMARY"
-    trap 'TELEGRAM_BOT_TOKEN="$_saved_token"; TELEGRAM_CHAT_ID="$_saved_chatid"; TELEGRAM_INTERVAL="$_saved_interval"; TELEGRAM_ENABLED="$_saved_enabled"; TELEGRAM_START_HOUR="$_saved_starthour"; TELEGRAM_SERVER_LABEL="$_saved_label"; TELEGRAM_ALERTS_ENABLED="$_saved_alerts"; TELEGRAM_DAILY_SUMMARY="$_saved_daily"; TELEGRAM_WEEKLY_SUMMARY="$_saved_weekly"; TELEGRAM_ALERTS_ENABLED="$_saved_alerts"; TELEGRAM_DAILY_SUMMARY="$_saved_daily"; TELEGRAM_WEEKLY_SUMMARY="$_saved_weekly"; trap - SIGINT; echo; return' SIGINT
+    # Nothing is saved before the bot works, so every way out goes back to the file.
+    # The service must not run meanwhile: it would fetch the /start message first.
+    _tg_cancel() {
+        trap - INT
+        load_settings
+        telegram_start_notify
+        [ -z "$1" ] || { echo -e "  ${RED}$1${NC}"; pause "Press any key..."; }
+    }
+    trap '_tg_cancel; echo ""; return 1' INT
+    telegram_stop_notify
+    if ! command -v python3 &>/dev/null; then
+        detect_os >/dev/null
+        log_info "Installing python3 (the bot reads its messages with it)..."
+        install_package python3 >/dev/null 2>&1 || log_warn "Could not install python3. Reports work, but bot commands will not."
+    fi
     clear
     echo -e "${CYAN}══════════════════════════════════════════════════════════════════${NC}"
     echo -e "              ${BOLD}TELEGRAM NOTIFICATIONS SETUP${NC}"
@@ -6162,44 +6569,30 @@ telegram_setup_wizard() {
     echo -e "  outbound connections to api.telegram.org from this server."
     echo -e "  This traffic may be visible to your network provider."
     echo ""
-    read -p "  Enter your bot token: " TELEGRAM_BOT_TOKEN < /dev/tty || { trap - SIGINT; TELEGRAM_BOT_TOKEN="$_saved_token"; return; }
+    read -p "  Enter your bot token: " TELEGRAM_BOT_TOKEN < /dev/tty || { _tg_cancel; return 1; }
     echo ""
-    # Trim whitespace
-    TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN## }"
-    TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN%% }"
+    TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN//[[:space:]]/}"
     if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
-        echo -e "  ${RED}No token entered. Setup cancelled.${NC}"
-        read -n 1 -s -r -p "  Press any key..." < /dev/tty || true
-        trap - SIGINT; return
+        _tg_cancel "No token entered. Setup cancelled."; return 1
     fi
 
     # Validate token format
-    if ! echo "$TELEGRAM_BOT_TOKEN" | grep -qE '^[0-9]+:[A-Za-z0-9_-]+$'; then
-        echo -e "  ${RED}Invalid token format. Should be like: 123456789:ABCdefGHI...${NC}"
-        TELEGRAM_BOT_TOKEN="$_saved_token"; TELEGRAM_CHAT_ID="$_saved_chatid"; TELEGRAM_INTERVAL="$_saved_interval"; TELEGRAM_ENABLED="$_saved_enabled"; TELEGRAM_START_HOUR="$_saved_starthour"; TELEGRAM_SERVER_LABEL="$_saved_label"; TELEGRAM_ALERTS_ENABLED="$_saved_alerts"; TELEGRAM_DAILY_SUMMARY="$_saved_daily"; TELEGRAM_WEEKLY_SUMMARY="$_saved_weekly"
-        read -n 1 -s -r -p "  Press any key..." < /dev/tty || true
-        trap - SIGINT; return
+    if ! [[ "$TELEGRAM_BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
+        _tg_cancel "Invalid token format. Should be like: 123456789:ABCdefGHI..."; return 1
     fi
 
     # Validate token is a real bot by calling getMe
     echo -ne "  Verifying bot token... "
-    local _me_cfg
-    _me_cfg=$(mktemp "${TMPDIR:-/tmp}/.tg_curl.XXXXXX") || true
-    if [ -n "$_me_cfg" ]; then
-        chmod 600 "$_me_cfg"
-        printf 'url = "https://api.telegram.org/bot%s/getMe"\n' "$TELEGRAM_BOT_TOKEN" > "$_me_cfg"
-        local _me_resp
-        _me_resp=$(curl -s --max-time 10 -K "$_me_cfg" 2>/dev/null)
-        rm -f "$_me_cfg"
-        if echo "$_me_resp" | grep -q '"ok":true'; then
-            echo -e "${GREEN}✓ Valid${NC}"
-        else
-            echo -e "${RED}✗ Invalid token${NC}"
-            echo -e "  ${RED}The Telegram API rejected this token. Please check it and try again.${NC}"
-            TELEGRAM_BOT_TOKEN="$_saved_token"; TELEGRAM_CHAT_ID="$_saved_chatid"; TELEGRAM_INTERVAL="$_saved_interval"; TELEGRAM_ENABLED="$_saved_enabled"; TELEGRAM_START_HOUR="$_saved_starthour"; TELEGRAM_SERVER_LABEL="$_saved_label"; TELEGRAM_ALERTS_ENABLED="$_saved_alerts"; TELEGRAM_DAILY_SUMMARY="$_saved_daily"; TELEGRAM_WEEKLY_SUMMARY="$_saved_weekly"
-            read -n 1 -s -r -p "  Press any key..." < /dev/tty || true
-            trap - SIGINT; return
-        fi
+    local _me_resp
+    _me_resp=$(telegram_api getMe)
+    if [[ "$_me_resp" == *'"ok":true'* ]]; then
+        echo -e "${GREEN}✓ Valid${NC}"
+    elif [[ "$_me_resp" == *'"error_code":401'* ]] || [[ "$_me_resp" == *'"error_code":404'* ]]; then
+        echo -e "${RED}✗ Invalid token${NC}"
+        _tg_cancel "Telegram does not know this token. Please check it and try again."; return 1
+    else
+        echo -e "${RED}✗ No answer${NC}"
+        _tg_cancel "Could not reach api.telegram.org from this server (is it blocked here?). Try again later."; return 1
     fi
 
     echo ""
@@ -6213,11 +6606,12 @@ telegram_setup_wizard() {
     echo -e ""
     echo -e "  3. Press Enter here when done..."
     echo ""
-    read -p "  Press Enter after sending /start to your bot... " < /dev/tty || { trap - SIGINT; TELEGRAM_BOT_TOKEN="$_saved_token"; TELEGRAM_CHAT_ID="$_saved_chatid"; TELEGRAM_INTERVAL="$_saved_interval"; TELEGRAM_ENABLED="$_saved_enabled"; TELEGRAM_START_HOUR="$_saved_starthour"; TELEGRAM_SERVER_LABEL="$_saved_label"; TELEGRAM_ALERTS_ENABLED="$_saved_alerts"; TELEGRAM_DAILY_SUMMARY="$_saved_daily"; TELEGRAM_WEEKLY_SUMMARY="$_saved_weekly"; return; }
+    read -p "  Press Enter after sending /start to your bot... " < /dev/tty || { _tg_cancel; return 1; }
 
     echo -ne "  Detecting chat ID... "
     local attempts=0
     TELEGRAM_CHAT_ID=""
+    _TG_CHAT_NAME=""
     while [ $attempts -lt 3 ] && [ -z "$TELEGRAM_CHAT_ID" ]; do
         if telegram_get_chat_id; then
             break
@@ -6247,20 +6641,27 @@ telegram_setup_wizard() {
                 attempts=$((attempts + 1))
                 sleep 2
             done
-        elif echo "$_manual_chatid" | grep -qE '^-?[0-9]+$'; then
+        elif [[ "$_manual_chatid" =~ ^-?[0-9]+$ ]]; then
             TELEGRAM_CHAT_ID="$_manual_chatid"
         else
             echo -e "  ${RED}Invalid chat ID. Must be a number.${NC}"
         fi
 
         if [ -z "$TELEGRAM_CHAT_ID" ]; then
-            echo -e "  ${RED}✗ Could not get chat ID. Setup cancelled.${NC}"
-            TELEGRAM_BOT_TOKEN="$_saved_token"; TELEGRAM_CHAT_ID="$_saved_chatid"; TELEGRAM_INTERVAL="$_saved_interval"; TELEGRAM_ENABLED="$_saved_enabled"; TELEGRAM_START_HOUR="$_saved_starthour"; TELEGRAM_SERVER_LABEL="$_saved_label"; TELEGRAM_ALERTS_ENABLED="$_saved_alerts"; TELEGRAM_DAILY_SUMMARY="$_saved_daily"; TELEGRAM_WEEKLY_SUMMARY="$_saved_weekly"
-            read -n 1 -s -r -p "  Press any key..." < /dev/tty || true
-            trap - SIGINT; return
+            _tg_cancel "✗ Could not get chat ID. Setup cancelled."; return 1
         fi
     fi
-    echo -e "${GREEN}✓ Chat ID: ${TELEGRAM_CHAT_ID}${NC}"
+    echo -e "${GREEN}✓ Chat ID: ${TELEGRAM_CHAT_ID}${NC} ${_TG_CHAT_NAME}"
+    # Anyone can write to a bot, and this chat gets control over the containers
+    echo ""
+    if [[ "$TELEGRAM_CHAT_ID" == -* ]]; then
+        echo -e "  ${YELLOW}⚠ This is a group: every member can stop and start your containers.${NC}"
+    fi
+    local _chat_ok=""
+    read -p "  Is this your chat? Only it will receive reports and can send commands. [Y/n] " _chat_ok < /dev/tty || _chat_ok="n"
+    if [[ "$_chat_ok" =~ ^[Nn] ]]; then
+        _tg_cancel "Setup cancelled. Send /start from the right account and try again."; return 1
+    fi
 
     echo ""
     echo -e "  ${BOLD}Step 3: Notification Mode${NC}"
@@ -6308,1177 +6709,457 @@ telegram_setup_wizard() {
         echo -e "  Reports will repeat every ${TELEGRAM_INTERVAL}h from this hour."
         echo ""
         read -p "  Start hour [0-23] (default 0): " shchoice < /dev/tty || true
-        if [ -n "$shchoice" ] && [ "$shchoice" -ge 0 ] 2>/dev/null && [ "$shchoice" -le 23 ] 2>/dev/null; then
-            TELEGRAM_START_HOUR=$shchoice
-        else
-            TELEGRAM_START_HOUR=0
-        fi
+        set_telegram_start_hour "$shchoice" || TELEGRAM_START_HOUR=0
     fi
-
-    TELEGRAM_ENABLED=true
-    save_settings
 
     echo ""
     echo -ne "  Sending test message... "
-    if telegram_test_message; then
-        echo -e "${GREEN}✓ Success!${NC}"
-    else
-        echo -e "${RED}✗ Failed to send. Check your token.${NC}"
-        TELEGRAM_BOT_TOKEN="$_saved_token"; TELEGRAM_CHAT_ID="$_saved_chatid"; TELEGRAM_INTERVAL="$_saved_interval"; TELEGRAM_ENABLED="$_saved_enabled"; TELEGRAM_START_HOUR="$_saved_starthour"; TELEGRAM_SERVER_LABEL="$_saved_label"; TELEGRAM_ALERTS_ENABLED="$_saved_alerts"; TELEGRAM_DAILY_SUMMARY="$_saved_daily"; TELEGRAM_WEEKLY_SUMMARY="$_saved_weekly"
-        save_settings
-        read -n 1 -s -r -p "  Press any key..." < /dev/tty || true
-        trap - SIGINT; return
+    if ! telegram_test_message; then
+        echo ""
+        _tg_cancel "✗ Failed to send. Check your token and chat ID."; return 1
     fi
-    # Only start the notification service if at least one notification type is enabled
-    if [ "$TELEGRAM_ALERTS_ENABLED" = "true" ] || [ "$TELEGRAM_DAILY_SUMMARY" = "true" ] || [ "$TELEGRAM_WEEKLY_SUMMARY" = "true" ]; then
-        telegram_start_notify
-    else
-        telegram_disable_service
+    echo -e "${GREEN}✓ Success!${NC}"
+    TELEGRAM_ENABLED=true
+    # Every bot counts its messages by itself
+    grep -qF "'${TELEGRAM_BOT_TOKEN}'" "$INSTALL_DIR/settings.conf" 2>/dev/null || rm -f "$STATS_DIR/tg_offset"
+    if ! save_settings; then
+        _tg_cancel "✗ Settings could not be saved."; return 1
     fi
+    telegram_start_notify
 
-    trap - SIGINT
+    trap - INT
     echo ""
     if [ "$TELEGRAM_ALERTS_ENABLED" = "true" ]; then
         echo -e "  ${GREEN}${BOLD}✓ Telegram notifications enabled!${NC}"
         echo -e "  You'll receive reports every ${TELEGRAM_INTERVAL}h starting at ${TELEGRAM_START_HOUR}:00."
     else
         echo -e "  ${GREEN}${BOLD}✓ Telegram bot connected!${NC}"
-        echo -e "  Auto-notifications are off. Use the menu to send reports manually."
+        echo -e "  Auto-notifications are off. Send /tor_status to the bot to get a report."
     fi
     echo ""
     read -n 1 -s -r -p "  Press any key to return..." < /dev/tty || true
 }
 
 telegram_generate_notify_script() {
-    cat > "$INSTALL_DIR/torware-telegram.sh" << 'TGEOF'
-#!/bin/bash
-# Torware Telegram Notification Service
-# Runs as a systemd service, sends periodic status reports
-INSTALL_DIR="REPLACE_INSTALL_DIR"
+    mkdir -p "$STATS_DIR"
+    { print_shared_code; cat << 'TGEOF'
 
-# Safe settings load with whitelist validation
-_settings_loaded=false
-if [ -f "$INSTALL_DIR/settings.conf" ]; then
-    if ! grep -vE '^\s*$|^\s*#|^[A-Za-z_][A-Za-z0-9_]*='\''[^'\'']*'\''$|^[A-Za-z_][A-Za-z0-9_]*=[0-9]+$|^[A-Za-z_][A-Za-z0-9_]*=(true|false)$' "$INSTALL_DIR/settings.conf" 2>/dev/null | grep -q .; then
-        source "$INSTALL_DIR/settings.conf"
-        _settings_loaded=true
-    else
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: settings.conf failed validation, cannot load" >&2
-    fi
-else
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: settings.conf not found at $INSTALL_DIR" >&2
-fi
-
-# Exit if not configured (exit 1 so systemd restarts us)
-if [ "$TELEGRAM_ENABLED" != "true" ] || [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Telegram not configured (enabled=$TELEGRAM_ENABLED, token=${TELEGRAM_BOT_TOKEN:+set}, chat=${TELEGRAM_CHAT_ID:+set})" >&2
-    [ "$_settings_loaded" = "true" ] && exit 0 || exit 1
-fi
-
-# Cache server IP once at startup
-_server_ip=$(curl -s --max-time 5 https://api.ipify.org 2>/dev/null \
-    || curl -s --max-time 5 https://ifconfig.me 2>/dev/null \
-    || echo "")
-
-escape_md() {
-    local text="$1"
-    text="${text//\\/\\\\}"
-    text="${text//\*/\\*}"
-    text="${text//_/\\_}"
-    text="${text//\`/\\\`}"
-    text="${text//\[/\\[}"
-    text="${text//\]/\\]}"
-    echo "$text"
-}
-
-telegram_send() {
-    local message="$1"
-    local token="${TELEGRAM_BOT_TOKEN}"
-    local chat_id="${TELEGRAM_CHAT_ID}"
-    { [ -z "$token" ] || [ -z "$chat_id" ]; } && return 1
-    local label="${TELEGRAM_SERVER_LABEL:-$(hostname 2>/dev/null || echo 'unknown')}"
-    label=$(escape_md "$label")
-    if [ -n "$_server_ip" ]; then
-        message="[${label} | ${_server_ip}] ${message}"
-    else
-        message="[${label}] ${message}"
-    fi
-    local _cfg
-    _cfg=$(mktemp "${TMPDIR:-/tmp}/.tg_curl.XXXXXX") || return 1
-    chmod 600 "$_cfg"
-    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" > "$_cfg"
-    curl -s --max-time 10 --max-filesize 1048576 -X POST \
-        -K "$_cfg" \
-        --data-urlencode "chat_id=${chat_id}" \
-        --data-urlencode "text=${message}" \
-        --data-urlencode "parse_mode=Markdown" \
-        >/dev/null 2>&1
-    rm -f "$_cfg"
-}
-
-telegram_send_photo() {
-    local photo_url="$1"
-    local caption="${2:-}"
-    local token="${TELEGRAM_BOT_TOKEN}"
-    local chat_id="${TELEGRAM_CHAT_ID}"
-    { [ -z "$token" ] || [ -z "$chat_id" ]; } && return 1
-    local label="${TELEGRAM_SERVER_LABEL:-$(hostname 2>/dev/null || echo 'unknown')}"
-    if [ -n "$caption" ]; then
-        caption="[${label}] ${caption}"
-    fi
-    local _cfg
-    _cfg=$(mktemp "${TMPDIR:-/tmp}/.tg_curl.XXXXXX") || return 1
-    chmod 600 "$_cfg"
-    printf 'url = "https://api.telegram.org/bot%s/sendPhoto"\n' "$token" > "$_cfg"
-    curl -s --max-time 15 --max-filesize 10485760 -X POST \
-        -K "$_cfg" \
-        --data-urlencode "chat_id=${chat_id}" \
-        --data-urlencode "photo=${photo_url}" \
-        --data-urlencode "caption=${caption}" \
-        --data-urlencode "parse_mode=Markdown" \
-        >/dev/null 2>&1
-    rm -f "$_cfg"
-}
-
-telegram_notify_mtproxy_started() {
-    # Send MTProxy link and QR code to Telegram when proxy starts
-    local token="${TELEGRAM_BOT_TOKEN}"
-    local chat_id="${TELEGRAM_CHAT_ID}"
-    { [ -z "$token" ] || [ -z "$chat_id" ]; } && return 0
-    [ "$TELEGRAM_ENABLED" != "true" ] && return 0
-    [ "$MTPROXY_ENABLED" != "true" ] && return 0
-
-    local server_ip
-    server_ip=$(get_public_ip)
-    [ -z "$server_ip" ] && return 1
-
-    local port="${MTPROXY_PORT:-8443}"
-    local secret="$MTPROXY_SECRET"
-    [ -z "$secret" ] && return 1
-
-    local https_link="https://t.me/proxy?server=${server_ip}&port=${port}&secret=${secret}"
-    local tg_link="tg://proxy?server=${server_ip}&port=${port}&secret=${secret}"
-
-    # URL-encode the link for QR code API
-    local encoded_link
-    encoded_link=$(printf '%s' "$https_link" | sed 's/&/%26/g; s/?/%3F/g; s/=/%3D/g; s/:/%3A/g; s|/|%2F|g')
-    local qr_url="https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encoded_link}"
-
-    # Send message with links
-    local message="📱 *MTProxy Started*
-
-🔗 *Proxy Link (tap to add):*
-\`${tg_link}\`
-
-🌐 *Web Link:*
-${https_link}
-
-📊 Port: ${port} | Domain: ${MTPROXY_DOMAIN}
-
-_Share the QR code below with users who need access._"
-
-    telegram_send "$message"
-
-    # Send QR code as photo
-    telegram_send_photo "$qr_url" "📱 *MTProxy QR Code* — Scan in Telegram to connect"
-}
-
-get_container_name() {
-    local i=$1
-    if [ "$i" -le 1 ]; then
-        echo "torware"
-    else
-        echo "torware-${i}"
-    fi
-}
-
-get_cpu_cores() {
-    local cores=1
-    if command -v nproc &>/dev/null; then
-        cores=$(nproc)
-    elif [ -f /proc/cpuinfo ]; then
-        cores=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
-    fi
-    [ "$cores" -lt 1 ] 2>/dev/null && cores=1
-    echo "$cores"
-}
-
-get_container_controlport() {
-    local idx=${1:-1}
-    echo $((${CONTROLPORT_BASE:-9051} + idx - 1))
-}
+#───────────────────────────────────────────────────────────────────────
+# Telegram bot: answers commands, sends reports, alerts and summaries
+#───────────────────────────────────────────────────────────────────────
 
 tg_log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >&2
 }
 
-# Query ControlPort with cookie authentication
-controlport_query() {
-    local cname=$1
-    local port=$2
-    shift 2
-    # Read cookie from inside the container
-    local cookie
-    cookie=$(timeout 5 docker exec "$cname" sh -c \
-        'od -A n -t x1 /var/lib/tor/control_auth_cookie 2>/dev/null | tr -d " \n"' 2>/dev/null)
-    [ -z "$cookie" ] && return 1
-    # Build and send the query
-    {
-        printf 'AUTHENTICATE %s\r\n' "$cookie"
-        for cmd in "$@"; do
-            printf '%s\r\n' "$cmd"
-        done
-        printf 'QUIT\r\n'
-    } | timeout 5 docker exec -i "$cname" sh -c "nc 127.0.0.1 $port" 2>/dev/null | tr -d '\r'
-}
-
-track_uptime() {
-    local running=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -c "^torware" 2>/dev/null || true)
-    running=${running:-0}
-    echo "$(date +%s)|${running}" >> "$INSTALL_DIR/relay_stats/uptime_log"
-    # Trim to 10080 lines (7 days of per-minute entries)
-    local log_file="$INSTALL_DIR/relay_stats/uptime_log"
-    local lines=$(wc -l < "$log_file" 2>/dev/null || echo 0)
-    if [ "$lines" -gt 10080 ] 2>/dev/null; then
-        tail -10080 "$log_file" > "${log_file}.tmp" && mv "${log_file}.tmp" "$log_file"
-    fi
-}
-
-calc_uptime_pct() {
-    local period_secs=${1:-86400}
-    local log_file="$INSTALL_DIR/relay_stats/uptime_log"
-    [ ! -s "$log_file" ] && echo "0" && return
-    local cutoff=$(( $(date +%s) - period_secs ))
-    local total=0
-    local up=0
-    while IFS='|' read -r ts count; do
-        [ "$ts" -lt "$cutoff" ] 2>/dev/null && continue
-        total=$((total + 1))
-        [ "$count" -gt 0 ] 2>/dev/null && up=$((up + 1))
-    done < "$log_file"
-    [ "$total" -eq 0 ] && echo "0" && return
-    awk "BEGIN {printf \"%.1f\", ($up/$total)*100}" 2>/dev/null || echo "0"
-}
-
-#═══════════════════════════════════════════════════════════════════════
-# Bandwidth History & Graphs
-#═══════════════════════════════════════════════════════════════════════
-
-record_bandwidth_sample() {
-    # Record current bandwidth to hourly history file
-    # Format: timestamp|download_bytes|upload_bytes
-    local history_file="$STATS_DIR/bandwidth_history"
-    local now=$(date +%s)
-    local hour=$(date +%Y-%m-%d-%H)
-
-    # Get current total traffic
-    local total_down=0 total_up=0
-    local count=${CONTAINER_COUNT:-1}
-
-    for i in $(seq 1 $count); do
-        local cname=$(get_container_name $i)
-        if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
-            local stats=$(docker logs --tail 1000 "$cname" 2>&1 | grep -oE 'Heartbeat:.*' | tail -1)
-            local down=$(echo "$stats" | grep -oE 'Read [0-9]+' | grep -oE '[0-9]+' || echo 0)
-            local up=$(echo "$stats" | grep -oE 'Written [0-9]+' | grep -oE '[0-9]+' || echo 0)
-            total_down=$((total_down + ${down:-0}))
-            total_up=$((total_up + ${up:-0}))
-        fi
-    done
-
-    # Add snowflake traffic
-    if is_snowflake_running; then
-        local sf_stats=$(get_snowflake_stats 2>/dev/null)
-        local sf_in=$(echo "$sf_stats" | awk '{print $2}')
-        local sf_out=$(echo "$sf_stats" | awk '{print $3}')
-        total_down=$((total_down + ${sf_in:-0}))
-        total_up=$((total_up + ${sf_out:-0}))
-    fi
-
-    # Add MTProxy traffic
-    if is_mtproxy_running; then
-        local mtp_stats=$(get_mtproxy_stats 2>/dev/null)
-        local mtp_in=$(echo "$mtp_stats" | awk '{print $1}')
-        local mtp_out=$(echo "$mtp_stats" | awk '{print $2}')
-        total_down=$((total_down + ${mtp_in:-0}))
-        total_up=$((total_up + ${mtp_out:-0}))
-    fi
-
-    # Append to history (keep last 24 hours = 24 entries max)
-    echo "${hour}|${total_down}|${total_up}" >> "$history_file"
-
-    # Trim to last 24 entries
-    if [ -f "$history_file" ]; then
-        tail -24 "$history_file" > "${history_file}.tmp"
-        mv "${history_file}.tmp" "$history_file"
-    fi
-}
-
-draw_ascii_graph() {
-    # Draw an ASCII bar graph
-    # Args: title, max_width, values (space-separated)
-    local title="$1"
-    local max_width=${2:-40}
-    shift 2
-    local values=("$@")
-    local max_val=1
-
-    # Find max value
-    for v in "${values[@]}"; do
-        [ "${v:-0}" -gt "$max_val" ] 2>/dev/null && max_val="$v"
-    done
-
-    echo -e "  ${BOLD}${title}${NC}"
-    echo -e "  ${DIM}$(printf '%.0s─' $(seq 1 $((max_width + 10))))${NC}"
-
-    local hour_offset=$((24 - ${#values[@]}))
-    local idx=0
-    for v in "${values[@]}"; do
-        local bar_len=0
-        if [ "$max_val" -gt 0 ] 2>/dev/null; then
-            bar_len=$((v * max_width / max_val))
-        fi
-        [ "$bar_len" -lt 0 ] && bar_len=0
-        [ "$bar_len" -gt "$max_width" ] && bar_len=$max_width
-
-        local hour_label=$((hour_offset + idx))
-        local bar=""
-        if [ "$bar_len" -gt 0 ]; then
-            bar=$(printf '█%.0s' $(seq 1 $bar_len))
-        fi
-
-        # Format value for display
-        local display_val
-        if [ "$v" -ge 1073741824 ] 2>/dev/null; then
-            display_val=$(awk "BEGIN {printf \"%.1fG\", $v/1073741824}")
-        elif [ "$v" -ge 1048576 ] 2>/dev/null; then
-            display_val=$(awk "BEGIN {printf \"%.1fM\", $v/1048576}")
-        elif [ "$v" -ge 1024 ] 2>/dev/null; then
-            display_val=$(awk "BEGIN {printf \"%.1fK\", $v/1024}")
-        else
-            display_val="${v}B"
-        fi
-
-        printf "  %2dh │${GREEN}%-${max_width}s${NC}│ %s\n" "$hour_label" "$bar" "$display_val"
-        ((idx++))
-    done
-    echo ""
-}
-
-show_bandwidth_graphs() {
-    local history_file="$STATS_DIR/bandwidth_history"
-
-    if [ ! -f "$history_file" ] || [ ! -s "$history_file" ]; then
-        echo -e "  ${YELLOW}No bandwidth history available yet.${NC}"
-        echo -e "  ${DIM}History is recorded hourly. Check back later.${NC}"
-        return
-    fi
-
-    # Read history into arrays
-    local -a hours=() downloads=() uploads=()
-    while IFS='|' read -r hour down up; do
-        hours+=("$hour")
-        downloads+=("${down:-0}")
-        uploads+=("${up:-0}")
-    done < "$history_file"
-
-    # Calculate deltas (difference between consecutive readings)
-    local -a down_deltas=() up_deltas=()
-    local prev_down=0 prev_up=0
-    for i in "${!downloads[@]}"; do
-        local d=${downloads[$i]:-0}
-        local u=${uploads[$i]:-0}
-        if [ "$i" -eq 0 ]; then
-            down_deltas+=(0)
-            up_deltas+=(0)
-        else
-            local dd=$((d - prev_down))
-            local ud=$((u - prev_up))
-            [ "$dd" -lt 0 ] && dd=0
-            [ "$ud" -lt 0 ] && ud=0
-            down_deltas+=("$dd")
-            up_deltas+=("$ud")
-        fi
-        prev_down=$d
-        prev_up=$u
-    done
-
-    echo ""
-    echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}"
-    echo -e "${CYAN}              📊 BANDWIDTH GRAPHS (Last 24h)                   ${NC}"
-    echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}"
-    echo ""
-
-    draw_ascii_graph "Download Traffic (hourly)" 35 "${down_deltas[@]}"
-    draw_ascii_graph "Upload Traffic (hourly)" 35 "${up_deltas[@]}"
-
-    # Summary
-    local total_down=0 total_up=0
-    for d in "${down_deltas[@]}"; do total_down=$((total_down + d)); done
-    for u in "${up_deltas[@]}"; do total_up=$((total_up + u)); done
-
-    echo -e "  ${BOLD}24h Summary:${NC}"
-    echo -e "    Download: ${GREEN}$(format_bytes $total_down)${NC}"
-    echo -e "    Upload:   ${GREEN}$(format_bytes $total_up)${NC}"
-    echo -e "    Total:    ${GREEN}$(format_bytes $((total_down + total_up)))${NC}"
-    echo ""
+# Number stored in a file, or the default
+read_number() {
+    local n
+    n=$(cat "$1" 2>/dev/null)
+    [[ "$n" =~ ^[0-9]+$ ]] && echo "$((10#$n))" || echo "$2"
 }
 
 rotate_cumulative_data() {
-    local data_file="$INSTALL_DIR/relay_stats/cumulative_data"
-    local marker="$INSTALL_DIR/relay_stats/.last_rotation_month"
-    local current_month=$(date '+%Y-%m')
-    local last_month=""
-    [ -f "$marker" ] && last_month=$(cat "$marker" 2>/dev/null)
-    if [ -z "$last_month" ]; then
-        echo "$current_month" > "$marker"
-        return
-    fi
-    if [ "$current_month" != "$last_month" ] && [ -s "$data_file" ]; then
+    local data_file="$STATS_DIR/cumulative_data"
+    local marker="$STATS_DIR/.last_rotation_month"
+    local current_month last_month
+    current_month=$(date '+%Y-%m')
+    last_month=$(cat "$marker" 2>/dev/null)
+    if [[ "$last_month" =~ ^[0-9]{4}-[0-9]{2}$ ]] && [ "$current_month" != "$last_month" ] && [ -s "$data_file" ]; then
         cp "$data_file" "${data_file}.${last_month}"
-        echo "$current_month" > "$marker"
-        local cutoff_ts=$(( $(date +%s) - 7776000 ))
-        for archive in "$INSTALL_DIR/relay_stats/cumulative_data."[0-9][0-9][0-9][0-9]-[0-9][0-9]; do
-            [ ! -f "$archive" ] && continue
-            local archive_mtime=$(stat -c %Y "$archive" 2>/dev/null || stat -f %m "$archive" 2>/dev/null || echo 0)
-            if [ "$archive_mtime" -gt 0 ] && [ "$archive_mtime" -lt "$cutoff_ts" ] 2>/dev/null; then
-                rm -f "$archive"
-            fi
-        done
+        # Keep three months
+        find "$STATS_DIR" -maxdepth 1 -name 'cumulative_data.[0-9][0-9][0-9][0-9]-[0-9][0-9]' -mtime +90 -exec rm -f {} + 2>/dev/null
     fi
+    [ "$current_month" = "$last_month" ] || echo "$current_month" > "$marker"
+}
+
+# Names of all containers that should be running
+configured_containers() {
+    local i
+    for i in $(relay_ids); do get_container_name "$i"; done
+    [ "$WEBTUNNEL_ENABLED" = "true" ] && [ "$WEBTUNNEL_WEB" != "own" ] && echo "$WEBTUNNEL_WEB_CONTAINER"
+    if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
+        for i in $(seq 1 "${SNOWFLAKE_COUNT:-1}"); do get_snowflake_name "$i"; done
+    fi
+    [ "$UNBOUNDED_ENABLED" = "true" ] && echo "$UNBOUNDED_CONTAINER"
+    [ "$MTPROXY_ENABLED" = "true" ] && echo "$MTPROXY_CONTAINER"
+}
+
+count_running() {
+    local name n=0
+    for name in $(configured_containers); do container_running "$name" && n=$((n + 1)); done
+    echo "$n"
+}
+
+total_connections() {
+    local i n=0
+    for i in $(relay_ids); do n=$((n + $(get_tor_connections "$i"))); done
+    echo "$n"
 }
 
 check_alerts() {
     [ "$TELEGRAM_ALERTS_ENABLED" != "true" ] && return
-    local now=$(date +%s)
-    local cooldown=3600
+    local now cooldown=3600 stats cpu_val ram_val
+    now=$(date +%s)
 
-    # CPU + RAM check
-    local torware_containers=$(docker ps --format '{{.Names}}' 2>/dev/null | grep "^torware" 2>/dev/null || true)
-    local stats_line=""
-    if [ -n "$torware_containers" ]; then
-        stats_line=$(timeout 10 docker stats --no-stream --format "{{.CPUPerc}} {{.MemPerc}}" $torware_containers 2>/dev/null | head -1)
-    fi
-    local raw_cpu=$(echo "$stats_line" | awk '{print $1}')
-    local ram_pct=$(echo "$stats_line" | awk '{print $2}')
+    # CPU as a share of the machine, RAM as a share of what the containers may use
+    stats=$(get_container_stats 2>/dev/null)
+    read -r cpu_val ram_val <<< "$(echo "$stats" | awk -v c="$(get_cpu_cores)" '
+        function mib(s) { return s ~ /GiB/ ? s * 1024 : s + 0 }
+        { printf "%.0f %.0f", $1 / c, (mib($4) > 0 ? mib($2) * 100 / mib($4) : 0) }')"
 
-    local cores=$(get_cpu_cores)
-    local cpu_val=$(awk "BEGIN {printf \"%.0f\", ${raw_cpu%\%} / $cores}" 2>/dev/null || echo 0)
-    if [ "${cpu_val:-0}" -gt 90 ] 2>/dev/null; then
-        cpu_breach=$((cpu_breach + 1))
-    else
-        cpu_breach=0
+    [ "${cpu_val:-0}" -gt 90 ] && cpu_breach=$((cpu_breach + 1)) || cpu_breach=0
+    if [ "$cpu_breach" -ge 3 ] && [ $((now - last_alert_cpu)) -ge $cooldown ]; then
+        telegram_send_message "⚠️ *Alert: High CPU*
+CPU usage at ${cpu_val}% for 3+ minutes" && last_alert_cpu=$now
     fi
-    if [ "$cpu_breach" -ge 3 ] && [ $((now - last_alert_cpu)) -ge $cooldown ] 2>/dev/null; then
-        telegram_send "⚠️ *Alert: High CPU*
-CPU usage at ${cpu_val}% for 3+ minutes"
-        last_alert_cpu=$now
-        cpu_breach=0
+    [ "${ram_val:-0}" -gt 90 ] && ram_breach=$((ram_breach + 1)) || ram_breach=0
+    if [ "$ram_breach" -ge 3 ] && [ $((now - last_alert_ram)) -ge $cooldown ]; then
+        telegram_send_message "⚠️ *Alert: High RAM*
+Containers use ${ram_val}% of their memory limit for 3+ minutes" && last_alert_ram=$now
     fi
 
-    local ram_val=${ram_pct%\%}
-    ram_val=${ram_val%%.*}
-    if [ "${ram_val:-0}" -gt 90 ] 2>/dev/null; then
-        ram_breach=$((ram_breach + 1))
-    else
-        ram_breach=0
-    fi
-    if [ "$ram_breach" -ge 3 ] && [ $((now - last_alert_ram)) -ge $cooldown ] 2>/dev/null; then
-        telegram_send "⚠️ *Alert: High RAM*
-Memory usage at ${ram_pct} for 3+ minutes"
-        last_alert_ram=$now
-        ram_breach=0
-    fi
-
-    # All containers down
-    local running=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -c "^torware" 2>/dev/null || true)
-    running=${running:-0}
-    if [ "$running" -eq 0 ] 2>/dev/null && [ $((now - last_alert_down)) -ge $cooldown ] 2>/dev/null; then
-        telegram_send "🔴 *Alert: All containers down*
-No Torware containers are running!"
-        last_alert_down=$now
-    fi
-
-    # Zero connections for 2+ hours
-    local total_circuits=0
-    for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-        local cname=$(get_container_name $i)
-        local cport=$(get_container_controlport $i)
-        local circ_out
-        circ_out=$(controlport_query "$cname" "$cport" "GETINFO circuit-status" 2>/dev/null) || true
-        local circ=$(echo "$circ_out" | grep -c BUILT 2>/dev/null || echo 0)
-        total_circuits=$((total_circuits + ${circ:-0}))
-    done
-    if [ "$total_circuits" -eq 0 ] 2>/dev/null; then
-        if [ "$zero_peers_since" -eq 0 ] 2>/dev/null; then
-            zero_peers_since=$now
-        elif [ $((now - zero_peers_since)) -ge 7200 ] && [ $((now - last_alert_peers)) -ge $cooldown ] 2>/dev/null; then
-            telegram_send "⚠️ *Alert: Zero connections*
-No active circuits for 2+ hours"
-            last_alert_peers=$now
-            zero_peers_since=$now
+    # All containers down. Twice in a row: a restart or update takes a moment.
+    if [ "$(count_running)" -eq 0 ]; then
+        down_breach=$((down_breach + 1))
+        if [ "$down_breach" -ge 2 ] && [ $((now - last_alert_down)) -ge $cooldown ]; then
+            telegram_send_message "🔴 *Alert: All containers down*
+No Torware containers are running!" && last_alert_down=$now
         fi
-    else
+        return
+    fi
+    down_breach=0
+
+    # Relays without any connection for 2+ hours
+    if [ -z "$(relay_ids)" ] || [ "$(total_connections)" -gt 0 ]; then
         zero_peers_since=0
+    elif [ "$zero_peers_since" -eq 0 ]; then
+        zero_peers_since=$now
+    elif [ $((now - zero_peers_since)) -ge 7200 ] && [ $((now - last_alert_peers)) -ge $cooldown ]; then
+        telegram_send_message "⚠️ *Alert: Zero connections*
+The relay has had no connections for 2+ hours" && last_alert_peers=$now
     fi
 }
 
+# time|circuits|bytes since installation|running containers, once an hour for 30 days
 record_snapshot() {
-    local running=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -c "^torware" 2>/dev/null || true)
-    running=${running:-0}
-    local total_circuits=0
-    for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-        local cname=$(get_container_name $i)
-        local circ=$(timeout 5 docker exec "$cname" sh -c 'echo "GETINFO circuit-status" | nc 127.0.0.1 9051 2>/dev/null | grep -c BUILT' 2>/dev/null || echo 0)
-        total_circuits=$((total_circuits + ${circ:-0}))
-    done
-    local data_file="$INSTALL_DIR/relay_stats/cumulative_data"
-    local total_bw=0
-    [ -s "$data_file" ] && total_bw=$(awk -F'|' '{s+=$2+$3} END{print s+0}' "$data_file" 2>/dev/null)
-    echo "$(date +%s)|${total_circuits}|${total_bw:-0}|${running}" >> "$INSTALL_DIR/relay_stats/report_snapshots"
-    local snap_file="$INSTALL_DIR/relay_stats/report_snapshots"
-    local lines=$(wc -l < "$snap_file" 2>/dev/null || echo 0)
-    if [ "$lines" -gt 720 ] 2>/dev/null; then
-        tail -720 "$snap_file" > "${snap_file}.tmp" && mv "${snap_file}.tmp" "$snap_file"
+    local i circuits=0 bytes snap_file="$STATS_DIR/report_snapshots"
+    for i in $(relay_ids); do circuits=$((circuits + $(get_tor_circuits "$i"))); done
+    bytes=$(awk -F'|' '{printf "%.0f", $1 + $2}' "$STATS_DIR/traffic_totals" 2>/dev/null)
+    echo "$(date +%s)|${circuits}|${bytes:-0}|$(count_running)" >> "$snap_file"
+    if [ "$(wc -l < "$snap_file")" -gt 744 ]; then
+        tail -n 720 "$snap_file" > "${snap_file}.tmp" && mv "${snap_file}.tmp" "$snap_file"
     fi
 }
 
+# Returns 1 if there is nothing to tell yet, 2 if it could not be sent
 build_summary() {
-    local period_label="$1"
-    local period_secs="$2"
-    local snap_file="$INSTALL_DIR/relay_stats/report_snapshots"
-    [ ! -s "$snap_file" ] && return
-    local cutoff=$(( $(date +%s) - period_secs ))
-    local peak_circuits=0
-    local sum_circuits=0
-    local count=0
-    local first_bw=0
-    local last_bw=0
-    local got_first=false
-    while IFS='|' read -r ts circuits bw running; do
-        [ "$ts" -lt "$cutoff" ] 2>/dev/null && continue
-        count=$((count + 1))
-        sum_circuits=$((sum_circuits + ${circuits:-0}))
-        [ "${circuits:-0}" -gt "$peak_circuits" ] 2>/dev/null && peak_circuits=${circuits:-0}
-        if [ "$got_first" = false ]; then
-            first_bw=${bw:-0}
-            got_first=true
-        fi
-        last_bw=${bw:-0}
-    done < "$snap_file"
-    [ "$count" -eq 0 ] && return
-
-    local avg_circuits=$((sum_circuits / count))
-    local period_bw=$((${last_bw:-0} - ${first_bw:-0}))
-    [ "$period_bw" -lt 0 ] 2>/dev/null && period_bw=0
-    local bw_fmt=$(awk "BEGIN {b=$period_bw; if(b>1099511627776) printf \"%.2f TB\",b/1099511627776; else if(b>1073741824) printf \"%.2f GB\",b/1073741824; else printf \"%.1f MB\",b/1048576}" 2>/dev/null)
-    local uptime_pct=$(calc_uptime_pct "$period_secs")
+    local period_label="$1" period_secs="$2"
+    local snap_file="$STATS_DIR/report_snapshots" peak avg points bw
+    [ -s "$snap_file" ] || return 1
+    # Traffic is counted from the last snapshot before the period, unless the bot was off then
+    read -r points peak avg bw <<< "$(awk -F'|' -v from="$(( $(date +%s) - period_secs ))" '
+        $1 < from {if ($1 >= from - 7200) {first=$3; have=1} next}
+        {if (!have) {first=$3; have=1} n++; s+=$2; if ($2>p) p=$2; last=$3}
+        END {if (n) printf "%d %d %d %.0f", n, p, s/n, (last>first) ? last-first : 0; else print 0}' "$snap_file")"
+    [ "${points:-0}" -gt 0 ] || return 1
 
     local msg="📋 *${period_label} Summary*"
     msg+=$'\n'"🕐 $(date '+%Y-%m-%d %H:%M %Z')"
-    msg+=$'\n'$'\n'"📊 Bandwidth served: ${bw_fmt}"
-    msg+=$'\n'"🔗 Peak circuits: ${peak_circuits} | Avg: ${avg_circuits}"
-    msg+=$'\n'"⏱ Uptime: ${uptime_pct}%"
-    msg+=$'\n'"📈 Data points: ${count}"
+    msg+=$'\n\n'"📊 Traffic: $(format_bytes "$bw")"
+    [ -n "$(relay_ids)" ] && msg+=$'\n'"🔗 Peak circuits: ${peak} | Avg: ${avg}"
+    msg+=$'\n'"⏱ Availability: $(calc_uptime_pct "$period_secs")%"
 
-    # New countries detection
-    local countries_file="$INSTALL_DIR/relay_stats/known_countries"
-    local data_file="$INSTALL_DIR/relay_stats/cumulative_data"
-    local new_countries=""
-    if [ -s "$data_file" ]; then
-        local current_countries=$(awk -F'|' '{if($1!="") print $1}' "$data_file" 2>/dev/null | sort -u)
-        if [ -f "$countries_file" ]; then
-            new_countries=$(comm -23 <(echo "$current_countries") <(sort "$countries_file") 2>/dev/null | head -5 | tr '\n' ', ' | sed 's/,$//')
-        fi
-        echo "$current_countries" > "$countries_file"
+    # New countries since the last summary of the same kind
+    local countries_file="$STATS_DIR/known_countries.${period_label}" current new=""
+    current=$(awk -F'|' '$1 != "" {print $1}' "$STATS_DIR/cumulative_data" 2>/dev/null | sort -u)
+    if [ -n "$current" ]; then
+        [ -f "$countries_file" ] && new=$(comm -23 <(echo "$current") <(sort -u "$countries_file") | head -n 5 | paste -sd, | sed 's/,/, /g')
     fi
-    if [ -n "$new_countries" ]; then
-        local safe_new=$(escape_md "$new_countries")
-        msg+=$'\n'"🆕 New countries: ${safe_new}"
-    fi
-
-    telegram_send "$msg"
+    [ -n "$new" ] && msg+=$'\n'"🆕 New countries: $(escape_md "$new")"
+    telegram_send_message "$msg" || return 2
+    [ -z "$current" ] || echo "$current" > "$countries_file"
 }
 
-format_bytes() {
-    local bytes=$1
-    [ -z "$bytes" ] || [ "$bytes" -eq 0 ] 2>/dev/null && echo "0 B" && return
-    if [ "$bytes" -ge 1073741824 ] 2>/dev/null; then
-        awk "BEGIN {printf \"%.2f GB\", $bytes/1073741824}"
-    elif [ "$bytes" -ge 1048576 ] 2>/dev/null; then
-        awk "BEGIN {printf \"%.2f MB\", $bytes/1048576}"
-    elif [ "$bytes" -ge 1024 ] 2>/dev/null; then
-        awk "BEGIN {printf \"%.1f KB\", $bytes/1024}"
+# "🟢 2d 3h 4m" or "🔴 stopped"
+container_state_text() {
+    if container_running "$1"; then
+        echo "🟢 up $(format_duration "$(get_container_uptime_secs "$1")")"
     else
-        echo "${bytes} B"
+        echo "🔴 stopped"
     fi
 }
 
-build_report() {
-    local count=${CONTAINER_COUNT:-1}
-    local report="📊 *Torware Status Report*"
-    report+=$'\n'
-    report+="🕐 $(date '+%Y-%m-%d %H:%M %Z')"
-    report+=$'\n'
-
-    local running=0 total_read=0 total_written=0 total_circuits=0 total_conns=0
-    local earliest_start=""
-
-    for i in $(seq 1 $count); do
-        local cname=$(get_container_name $i)
-        if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$"; then
-            running=$((running + 1))
-            local started=$(docker inspect --format='{{.State.StartedAt}}' "$cname" 2>/dev/null | cut -d'.' -f1)
-            if [ -n "$started" ]; then
-                local se=$(date -d "$started" +%s 2>/dev/null || echo 0)
-                if [ -z "$earliest_start" ] || [ "$se" -lt "$earliest_start" ] 2>/dev/null; then
-                    earliest_start=$se
-                fi
-            fi
-            # Traffic via ControlPort (with cookie auth)
-            local cport=$(get_container_controlport $i)
-            local cp_out
-            cp_out=$(controlport_query "$cname" "$cport" "GETINFO traffic/read" "GETINFO traffic/written" 2>/dev/null) || true
-            local rb=$(echo "$cp_out" | sed -n 's/.*traffic\/read=\([0-9]*\).*/\1/p' | head -1); rb=${rb:-0}
-            local wb=$(echo "$cp_out" | sed -n 's/.*traffic\/written=\([0-9]*\).*/\1/p' | head -1); wb=${wb:-0}
-            total_read=$((total_read + rb))
-            total_written=$((total_written + wb))
-            # Circuits
-            local circ_out
-            circ_out=$(controlport_query "$cname" "$cport" "GETINFO circuit-status" 2>/dev/null) || true
-            local circ=$(echo "$circ_out" | grep -cE '^[0-9]+ (BUILT|EXTENDED|LAUNCHED)' 2>/dev/null || echo 0)
-            circ=${circ//[^0-9]/}; circ=${circ:-0}
-            total_circuits=$((total_circuits + circ))
-            # Connections
-            local conn_out
-            conn_out=$(controlport_query "$cname" "$cport" "GETINFO orconn-status" 2>/dev/null) || true
-            local conn=$(echo "$conn_out" | grep -c '\$' 2>/dev/null || echo 0)
-            conn=${conn//[^0-9]/}; conn=${conn:-0}
-            total_conns=$((total_conns + conn))
+run_command() {
+    local cmd="$1" i name msg action num a b c n cc
+    # "/tor_status@my_bot" is how commands arrive in a group
+    cmd="${cmd%%@*}"
+    case "$cmd" in
+        /status|/stats) cmd="/tor_status" ;;
+        /start|/help) cmd="/tor_help" ;;
+        /peers|/uptime|/containers|/snowflake|/unbounded|/webtunnel|/mtproxy) cmd="/tor_${cmd#/}" ;;
+    esac
+    if [[ "$cmd" =~ ^/tor_(start|stop|restart)_([0-9]{1,2})$ ]]; then
+        action="${BASH_REMATCH[1]}"
+        num=$((10#${BASH_REMATCH[2]}))
+        if [ "$num" -lt 1 ] || [ "$num" -gt "${CONTAINER_COUNT:-1}" ]; then
+            telegram_send_message "❌ There is no container ${num}. Configured: ${CONTAINER_COUNT:-1}."
+            return
         fi
-    done
-
-    # Include snowflake
-    local total_containers=$count
-    local total_running=$running
-    local sf_conns=0 sf_in=0 sf_out=0
-    if [ "${SNOWFLAKE_ENABLED:-false}" = "true" ]; then
-        total_containers=$((total_containers + ${SNOWFLAKE_COUNT:-1}))
-        for _sfi in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
-            local _sfn=$(get_snowflake_name $_sfi)
-            local _sfm=$(get_snowflake_metrics_port $_sfi)
-            if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${_sfn}$"; then
-                total_running=$((total_running + 1))
-                local sf_metrics=$(curl -s --max-time 3 "http://127.0.0.1:${_sfm}/internal/metrics" 2>/dev/null)
-                [ -n "$sf_metrics" ] && sf_conns=$((sf_conns + $(echo "$sf_metrics" | awk '/^tor_snowflake_proxy_connections_total[{ ]/ { sum += $NF } END { printf "%.0f", sum }' 2>/dev/null || echo 0)))
-                local sf_log=$(docker logs "$_sfn" 2>&1 | grep "Traffic Relayed" 2>/dev/null)
-                if [ -n "$sf_log" ]; then
-                    sf_in=$((sf_in + $(echo "$sf_log" | awk -F'[↓↑]' '{ split($2, a, " "); gsub(/[^0-9.]/, "", a[1]); sum += a[1] } END { printf "%.0f", sum * 1024 }' 2>/dev/null || echo 0)))
-                    sf_out=$((sf_out + $(echo "$sf_log" | awk -F'[↓↑]' '{ split($3, a, " "); gsub(/[^0-9.]/, "", a[1]); sum += a[1] } END { printf "%.0f", sum * 1024 }' 2>/dev/null || echo 0)))
-                fi
-            fi
-        done
-        total_read=$((total_read + sf_in))
-        total_written=$((total_written + sf_out))
-    fi
-
-    # Include Unbounded in totals
-    local ub_rpt_conns=0
-    if [ "${UNBOUNDED_ENABLED:-false}" = "true" ]; then
-        total_containers=$((total_containers + 1))
-        if is_unbounded_running; then
-            total_running=$((total_running + 1))
-            local ub_rpt_s=$(get_unbounded_stats 2>/dev/null)
-            ub_rpt_conns=$(echo "$ub_rpt_s" | awk '{print $2}')
-        fi
-    fi
-
-    if [ -n "$earliest_start" ] && [ "$earliest_start" -gt 0 ] 2>/dev/null; then
-        local now=$(date +%s) up=$(($(date +%s) - earliest_start))
-        local days=$((up / 86400)) hours=$(( (up % 86400) / 3600 )) mins=$(( (up % 3600) / 60 ))
-        if [ "$days" -gt 0 ]; then
-            report+="⏱ Uptime: ${days}d ${hours}h ${mins}m"
+        name=$(get_container_name "$num")
+        clear_relay_cache "$num"
+        if [ "$action" = "start" ]; then
+            docker start "$name" >/dev/null 2>&1
         else
-            report+="⏱ Uptime: ${hours}h ${mins}m"
-        fi
-        report+=$'\n'
-    fi
-
-    report+="📦 Containers: ${total_running}/${total_containers} running"
-    report+=$'\n'
-    report+="🔗 Circuits: ${total_circuits} | Connections: ${total_conns}"
-    report+=$'\n'
-    report+="📊 Traffic: ↓ $(format_bytes $total_read) ↑ $(format_bytes $total_written)"
-    report+=$'\n'
-
-    # Snowflake detail line
-    if [ "${SNOWFLAKE_ENABLED:-false}" = "true" ] && [ "$sf_conns" -gt 0 ] 2>/dev/null; then
-        local sf_total=$((sf_in + sf_out))
-        report+="❄ Snowflake: ${sf_conns} conns | $(format_bytes $sf_total) transferred"
-        report+=$'\n'
-    fi
-
-    # Unbounded detail line
-    if [ "${UNBOUNDED_ENABLED:-false}" = "true" ] && [ "${ub_rpt_conns:-0}" -gt 0 ] 2>/dev/null; then
-        report+="🌐 Unbounded: ${ub_rpt_conns} connections served"
-        report+=$'\n'
-    fi
-
-    # Uptime %
-    local uptime_pct=$(calc_uptime_pct 86400)
-    [ "${uptime_pct}" != "0" ] && report+="📈 Availability: ${uptime_pct}% (24h)"$'\n'
-
-    # CPU / RAM
-    local names=""
-    for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-        names+=" $(get_container_name $i)"
-    done
-    if [ "${SNOWFLAKE_ENABLED:-false}" = "true" ]; then
-        for _sfi in $(seq 1 ${SNOWFLAKE_COUNT:-1}); do
-            local _sfn=$(get_snowflake_name $_sfi)
-            docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${_sfn}$" && names+=" $_sfn"
-        done
-    fi
-    local stats=$(timeout 10 docker stats --no-stream --format "{{.CPUPerc}} {{.MemUsage}}" $names 2>/dev/null | head -1)
-    if [ -n "$stats" ]; then
-        local raw_cpu=$(echo "$stats" | awk '{print $1}')
-        local cores=$(get_cpu_cores)
-        local cpu=$(awk "BEGIN {printf \"%.1f%%\", ${raw_cpu%\%} / $cores}" 2>/dev/null || echo "$raw_cpu")
-        local sys_ram=""
-        if command -v free &>/dev/null; then
-            local free_out=$(free -m 2>/dev/null)
-            local ram_used=$(echo "$free_out" | awk '/^Mem:/{if ($3>=1024) printf "%.1fGiB",$3/1024; else printf "%dMiB",$3}')
-            local ram_total=$(echo "$free_out" | awk '/^Mem:/{if ($2>=1024) printf "%.1fGiB",$2/1024; else printf "%dMiB",$2}')
-            sys_ram="${ram_used} / ${ram_total}"
-        fi
-        if [ -n "$sys_ram" ]; then
-            report+="🖥 CPU: ${cpu} | RAM: ${sys_ram}"
-        else
-            local ram=$(echo "$stats" | awk '{print $2, $3, $4}')
-            report+="🖥 CPU: ${cpu} | RAM: ${ram}"
-        fi
-        report+=$'\n'
-    fi
-
-    printf '%s' "$report"
-}
-
-process_commands() {
-    local offset_file="$INSTALL_DIR/relay_stats/tg_offset"
-    local offset=0
-    [ -f "$offset_file" ] && offset=$(cat "$offset_file" 2>/dev/null)
-    offset=${offset:-0}
-    [ "$offset" -eq "$offset" ] 2>/dev/null || offset=0
-
-    local _cfg
-    _cfg=$(mktemp "${TMPDIR:-/tmp}/.tg_curl.XXXXXX") || return
-    chmod 600 "$_cfg"
-    printf 'url = "https://api.telegram.org/bot%s/getUpdates?offset=%s&timeout=0"\n' "$TELEGRAM_BOT_TOKEN" "$((offset + 1))" > "$_cfg"
-    local response
-    response=$(curl -s --max-time 10 --max-filesize 1048576 -K "$_cfg" 2>/dev/null)
-    rm -f "$_cfg"
-    [ -z "$response" ] && return
-
-    if ! command -v python3 &>/dev/null; then
+            docker "$action" -t 35 "$name" >/dev/null 2>&1
+        fi && msg="✅ Container ${num}: ${action} done" || msg="❌ Could not ${action} container ${num}. Run 'torware start' on the server."
+        telegram_send_message "$msg"
         return
     fi
+    case "$cmd" in
+        /tor_status)
+            telegram_send_message "$(telegram_build_report_text)"
+            ;;
+        /tor_peers)
+            msg="🔗 *Current connections*"
+            for i in $(relay_ids); do
+                name="C${i} \\[$(get_container_relay_type "$i")]"
+                [ "$i" = "webtunnel" ] && name="WebTunnel"
+                msg+=$'\n'"${name}: $(get_tor_connections "$i") connections, $(get_tor_circuits "$i") circuits"
+            done
+            [ -z "$(relay_ids)" ] && msg="🔗 No Tor relay on this server (proxies only)."
+            n=$(awk -F'|' '{c[$2]+=$3} END {for (x in c) print c[x] "|" x}' "$STATS_DIR/tracker_snapshot" 2>/dev/null | sort -t'|' -k1 -nr | head -n 5)
+            if [ -n "$n" ]; then
+                msg+=$'\n\n'"🗺 *Top countries:*"
+                while IFS='|' read -r a b; do msg+=$'\n'"$(escape_md "$b"): ${a}"; done <<< "$n"
+            fi
+            telegram_send_message "$msg"
+            ;;
+        /tor_uptime|/tor_containers)
+            msg="📦 *Containers*"
+            for name in $(configured_containers); do
+                msg+=$'\n'"$(escape_md "$name"): $(container_state_text "$name")"
+            done
+            msg+=$'\n\n'"📈 Availability: $(calc_uptime_pct 86400)% (24h)"
+            [ "${CONTAINER_COUNT:-1}" -gt 0 ] && msg+=$'\n'"Manage relays: /tor\\_restart\\_1  /tor\\_stop\\_1  /tor\\_start\\_1"
+            telegram_send_message "$msg"
+            ;;
+        /tor_snowflake)
+            if [ "$SNOWFLAKE_ENABLED" != "true" ]; then
+                telegram_send_message "❄ Snowflake proxy is not enabled."
+                return
+            fi
+            read -r a b c <<< "$(get_snowflake_stats)"
+            msg="❄ *Snowflake Proxy*"
+            for i in $(seq 1 "${SNOWFLAKE_COUNT:-1}"); do msg+=$'\n'"$(get_snowflake_name "$i"): $(container_state_text "$(get_snowflake_name "$i")")"; done
+            msg+=$'\n'"👥 Connections: ${a}"$'\n'"📊 Traffic: ↓ $(format_bytes "$b") ↑ $(format_bytes "$c")"
+            n=$(get_snowflake_country_stats 2>/dev/null | head -n 5)
+            if [ -n "$n" ]; then
+                msg+=$'\n'"🗺 Top countries:"
+                while IFS='|' read -r a cc; do msg+=$'\n'"  $(escape_md "$(country_code_to_name "$cc")"): ${a}"; done <<< "$n"
+            fi
+            telegram_send_message "$msg"
+            ;;
+        /tor_unbounded)
+            if [ "$UNBOUNDED_ENABLED" != "true" ]; then
+                telegram_send_message "🌐 Unbounded proxy is not enabled."
+                return
+            fi
+            read -r a b <<< "$(get_unbounded_stats)"
+            telegram_send_message "🌐 *Unbounded Proxy (Lantern)*
+Status: $(container_state_text "$UNBOUNDED_CONTAINER")
+👥 Live connections: ${a}
+📊 All-time connections: ${b}"
+            ;;
+        /tor_webtunnel)
+            if [ "$WEBTUNNEL_ENABLED" != "true" ]; then
+                telegram_send_message "🕸 The WebTunnel bridge is not enabled."
+                return
+            fi
+            read -r a b <<< "$(get_tor_traffic webtunnel)"
+            msg="🕸 *WebTunnel Bridge*
+Bridge: $(container_state_text "$WEBTUNNEL_CONTAINER")"
+            [ "$WEBTUNNEL_WEB" = "own" ] || msg+=$'\n'"Web server: $(container_state_text "$WEBTUNNEL_WEB_CONTAINER")"
+            telegram_send_message "${msg}
+🔗 Connections: $(get_tor_connections webtunnel)
+📊 Traffic: ↓ $(format_bytes "$a") ↑ $(format_bytes "$b")
 
-    local parsed
-    parsed=$(python3 -c "
-import json, sys
-try:
-    data = json.loads(sys.argv[1])
-    if not data.get('ok'): sys.exit(0)
-    results = data.get('result', [])
-    if not results: sys.exit(0)
-    for r in results:
-        uid = r.get('update_id', 0)
-        msg = r.get('message', {})
-        chat_id = msg.get('chat', {}).get('id', 0)
-        text = msg.get('text', '')
-        if str(chat_id) == '$TELEGRAM_CHAT_ID' and text.startswith('/'):
-            print(f'{uid}|{text}')
-        else:
-            print(f'{uid}|')
-except Exception:
-    try:
-        data = json.loads(sys.argv[1])
-        results = data.get('result', [])
-        if results:
-            max_uid = max(r.get('update_id', 0) for r in results)
-            if max_uid > 0:
-                print(f'{max_uid}|')
-    except Exception:
-        pass
-" "$response" 2>/dev/null)
+The bridge line is not sent here. Get it on the server: torware bridge-line"
+            ;;
+        /tor_mtproxy)
+            if [ "$MTPROXY_ENABLED" != "true" ]; then
+                telegram_send_message "📱 MTProxy is not enabled."
+                return
+            fi
+            read -r a b <<< "$(get_mtproxy_stats)"
+            telegram_send_message "📱 *MTProxy (Telegram)*
+Status: $(container_state_text "$MTPROXY_CONTAINER")
+📊 Traffic: ↓ $(format_bytes "$a") ↑ $(format_bytes "$b")
+🔗 Port: ${MTPROXY_PORT} | Domain: $(escape_md "$MTPROXY_DOMAIN")
 
-    [ -z "$parsed" ] && return
+Send /tor\\_mtproxy\\_qr to get the proxy details and QR code."
+            ;;
+        /tor_mtproxy_qr)
+            if [ "$MTPROXY_ENABLED" != "true" ]; then
+                telegram_send_message "📱 MTProxy is not enabled."
+            elif ! is_mtproxy_running; then
+                telegram_send_message "📱 MTProxy is not running. Start it first."
+            else
+                telegram_notify_mtproxy_started || telegram_send_message "❌ Could not send the proxy details or QR code. Run 'torware mtproxy' on the server."
+            fi
+            ;;
+        /tor_help)
+            telegram_send_message "📖 *Available Commands*
+/tor\\_status — Full status report
+/tor\\_peers — Connections and top countries
+/tor\\_containers — State and uptime of every container
+/tor\\_snowflake — Snowflake proxy details
+/tor\\_unbounded — Unbounded (Lantern) proxy details
+/tor\\_webtunnel — WebTunnel bridge details
+/tor\\_mtproxy — MTProxy (Telegram) proxy details
+/tor\\_mtproxy\\_qr — Get MTProxy details and QR code
+/tor\\_restart\\_1 — Restart relay 1 (also: stop, start)
+/tor\\_help — Show this help
 
-    local max_id=$offset
-    while IFS='|' read -r uid cmd; do
-        [ -z "$uid" ] && continue
-        [ "$uid" -gt "$max_id" ] 2>/dev/null && max_id=$uid
-        # Normalize shorthand commands to /tor_ prefix
-        case "$cmd" in
-            /status|/status@*) cmd="/tor_status" ;;
-            /stats|/stats@*) cmd="/tor_status" ;;
-            /start|/start@*) cmd="/tor_help" ;;
-            /help|/help@*) cmd="/tor_help" ;;
-            /peers|/peers@*) cmd="/tor_peers" ;;
-            /uptime|/uptime@*) cmd="/tor_uptime" ;;
-            /containers|/containers@*) cmd="/tor_containers" ;;
-            /snowflake|/snowflake@*) cmd="/tor_snowflake" ;;
-            /unbounded|/unbounded@*) cmd="/tor_unbounded" ;;
-            /mtproxy|/mtproxy@*) cmd="/tor_mtproxy" ;;
-        esac
-        case "$cmd" in
-            /tor_status|/tor_status@*)
-                local report=$(build_report)
-                telegram_send "$report"
-                ;;
-            /tor_peers|/tor_peers@*)
-                local total_circuits=0
-                for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-                    local cname=$(get_container_name $i)
-                    local cport=$(get_container_controlport $i)
-                    local circ_out
-                    circ_out=$(controlport_query "$cname" "$cport" "GETINFO circuit-status" 2>/dev/null) || true
-                    local circ=$(echo "$circ_out" | grep -c BUILT 2>/dev/null || echo 0)
-                    total_circuits=$((total_circuits + ${circ:-0}))
-                done
-                telegram_send "🔗 Active circuits: ${total_circuits}"
-                ;;
-            /tor_uptime|/tor_uptime@*)
-                local ut_msg="⏱ *Uptime Report*"
-                ut_msg+="\n"
-                for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-                    local cname=$(get_container_name $i)
-                    local is_running=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -c "^${cname}$" || true)
-                    if [ "${is_running:-0}" -gt 0 ]; then
-                        local started=$(docker inspect --format='{{.State.StartedAt}}' "$cname" 2>/dev/null)
-                        if [ -n "$started" ]; then
-                            local se=$(date -d "$started" +%s 2>/dev/null || echo 0)
-                            local diff=$(( $(date +%s) - se ))
-                            local d=$((diff / 86400)) h=$(( (diff % 86400) / 3600 )) m=$(( (diff % 3600) / 60 ))
-                            ut_msg+="\n📦 Container ${i}: ${d}d ${h}h ${m}m"
-                        else
-                            ut_msg+="\n📦 Container ${i}: ⚠ unknown"
-                        fi
-                    else
-                        ut_msg+="\n📦 Container ${i}: 🔴 stopped"
-                    fi
-                done
-                local avail=$(calc_uptime_pct 86400)
-                ut_msg+="\n\n📈 Availability: ${avail}% (24h)"
-                telegram_send "$ut_msg"
-                ;;
-            /tor_containers|/tor_containers@*)
-                local ct_msg="📦 *Container Status*"
-                ct_msg+="\n"
-                local docker_names=$(docker ps --format '{{.Names}}' 2>/dev/null)
-                for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-                    local cname=$(get_container_name $i)
-                    ct_msg+="\n"
-                    if echo "$docker_names" | grep -q "^${cname}$"; then
-                        local safe_cname=$(escape_md "$cname")
-                        ct_msg+="C${i} (${safe_cname}): 🟢 Running"
-                        local cport=$(get_container_controlport $i)
-                        local circ_out
-                        circ_out=$(controlport_query "$cname" "$cport" "GETINFO circuit-status" 2>/dev/null) || true
-                        local circ=$(echo "$circ_out" | grep -c BUILT 2>/dev/null || echo 0)
-                        ct_msg+="\n  🔗 Circuits: ${circ:-0}"
-                    else
-                        local safe_cname=$(escape_md "$cname")
-                        ct_msg+="C${i} (${safe_cname}): 🔴 Stopped"
-                    fi
-                    ct_msg+="\n"
-                done
-                ct_msg+="\n/tor\_restart\_N  /tor\_stop\_N  /tor\_start\_N — manage containers"
-                telegram_send "$ct_msg"
-                ;;
-            /tor_restart_*|/tor_stop_*|/tor_start_*)
-                local action="${cmd%%_*}"     # /tor_restart, /tor_stop, or /tor_start
-                # Remove the /tor_ prefix to get restart, stop, start
-                action="${action#/tor_}"
-                local num="${cmd##*_}"
-                num="${num%%@*}"              # strip @botname suffix
-                if ! [[ "$num" =~ ^[0-9]+$ ]] || [ "$num" -lt 1 ] || [ "$num" -gt "${CONTAINER_COUNT:-1}" ]; then
-                    telegram_send "❌ Invalid container number: ${num}. Use 1-${CONTAINER_COUNT:-1}."
-                else
-                    local cname=$(get_container_name "$num")
-                    if docker "$action" "$cname" >/dev/null 2>&1; then
-                        local emoji="✅"
-                        [ "$action" = "stop" ] && emoji="🛑"
-                        [ "$action" = "start" ] && emoji="🟢"
-                        local safe_cname=$(escape_md "$cname")
-                        telegram_send "${emoji} Container ${num} (${safe_cname}): ${action} successful"
-                    else
-                        local safe_cname=$(escape_md "$cname")
-                        telegram_send "❌ Failed to ${action} container ${num} (${safe_cname})"
-                    fi
-                fi
-                ;;
-            /tor_snowflake|/tor_snowflake@*)
-                if [ "${SNOWFLAKE_ENABLED:-false}" != "true" ]; then
-                    telegram_send "❄ Snowflake proxy is not enabled."
-                elif ! is_snowflake_running; then
-                    telegram_send "❄ *Snowflake Proxy*
-🔴 Status: Stopped"
-                else
-                    local _sf_agg=$(get_snowflake_stats 2>/dev/null)
-                    local sf_total_conns=$(echo "$_sf_agg" | awk '{print $1}')
-                    local sf_in=$(echo "$_sf_agg" | awk '{print $2}')
-                    local sf_out=$(echo "$_sf_agg" | awk '{print $3}')
-                    sf_total_conns=${sf_total_conns:-0}; sf_in=${sf_in:-0}; sf_out=${sf_out:-0}
-                    local sf_total=$((sf_in + sf_out))
-                    local sf_started=$(docker inspect --format='{{.State.StartedAt}}' "$(get_snowflake_name 1)" 2>/dev/null | cut -d'.' -f1)
-                    local sf_uptime="unknown"
-                    if [ -n "$sf_started" ]; then
-                        local sf_se=$(date -d "$sf_started" +%s 2>/dev/null || echo 0)
-                        if [ "$sf_se" -gt 0 ] 2>/dev/null; then
-                            local sf_diff=$(( $(date +%s) - sf_se ))
-                            local sf_d=$((sf_diff / 86400)) sf_h=$(( (sf_diff % 86400) / 3600 )) sf_m=$(( (sf_diff % 3600) / 60 ))
-                            [ "$sf_d" -gt 0 ] && sf_uptime="${sf_d}d ${sf_h}h ${sf_m}m" || sf_uptime="${sf_h}h ${sf_m}m"
-                        fi
-                    fi
-                    # Top countries
-                    local sf_countries=""
-                    sf_countries=$(get_snowflake_country_stats 2>/dev/null | head -5)
-                    local sf_msg="❄ *Snowflake Proxy* (${SNOWFLAKE_COUNT:-1} instance(s))
-🟢 Status: Running
-⏱ Uptime: ${sf_uptime}
-👥 Total connections: ${sf_total_conns}
-📊 Traffic: ↓ $(format_bytes $sf_in) ↑ $(format_bytes $sf_out)
-💾 Total transferred: $(format_bytes $sf_total)"
-                    if [ -n "$sf_countries" ]; then
-                        sf_msg+=$'\n'"🗺 Top countries:"
-                        while IFS='|' read -r cnt cc; do
-                            [ -z "$cc" ] && continue
-                            sf_msg+=$'\n'"  ${cc}: ${cnt}"
-                        done <<< "$sf_countries"
-                    fi
-                    telegram_send "$sf_msg"
-                fi
-                ;;
-            /tor_unbounded|/tor_unbounded@*)
-                if [ "${UNBOUNDED_ENABLED:-false}" != "true" ]; then
-                    telegram_send "🌐 Unbounded proxy is not enabled."
-                elif ! is_unbounded_running; then
-                    telegram_send "🌐 *Unbounded Proxy (Lantern)*
-🔴 Status: Stopped"
-                else
-                    local _ub_agg=$(get_unbounded_stats 2>/dev/null)
-                    local ub_live_conns=$(echo "$_ub_agg" | awk '{print $1}')
-                    local ub_total_conns=$(echo "$_ub_agg" | awk '{print $2}')
-                    ub_live_conns=${ub_live_conns:-0}; ub_total_conns=${ub_total_conns:-0}
-                    local ub_started=$(docker inspect --format='{{.State.StartedAt}}' "$UNBOUNDED_CONTAINER" 2>/dev/null | cut -d'.' -f1)
-                    local ub_uptime="unknown"
-                    if [ -n "$ub_started" ]; then
-                        local ub_se=$(date -d "$ub_started" +%s 2>/dev/null || echo 0)
-                        if [ "$ub_se" -gt 0 ] 2>/dev/null; then
-                            local ub_diff=$(( $(date +%s) - ub_se ))
-                            local ub_d=$((ub_diff / 86400)) ub_h=$(( (ub_diff % 86400) / 3600 )) ub_m=$(( (ub_diff % 3600) / 60 ))
-                            [ "$ub_d" -gt 0 ] && ub_uptime="${ub_d}d ${ub_h}h ${ub_m}m" || ub_uptime="${ub_h}h ${ub_m}m"
-                        fi
-                    fi
-                    local ub_msg="🌐 *Unbounded Proxy (Lantern)*
-🟢 Status: Running
-⏱ Uptime: ${ub_uptime}
-👥 Live connections: ${ub_live_conns}
-📊 All-time connections: ${ub_total_conns}"
-                    telegram_send "$ub_msg"
-                fi
-                ;;
-            /tor_mtproxy|/tor_mtproxy@*)
-                if [ "${MTPROXY_ENABLED:-false}" != "true" ]; then
-                    telegram_send "📱 MTProxy is not enabled."
-                elif ! is_mtproxy_running; then
-                    telegram_send "📱 *MTProxy (Telegram)*
-🔴 Status: Stopped"
-                else
-                    local _mtp_agg=$(get_mtproxy_stats 2>/dev/null)
-                    local mtp_in=$(echo "$_mtp_agg" | awk '{print $1}')
-                    local mtp_out=$(echo "$_mtp_agg" | awk '{print $2}')
-                    mtp_in=${mtp_in:-0}; mtp_out=${mtp_out:-0}
-                    local mtp_started=$(docker inspect --format='{{.State.StartedAt}}' "$MTPROXY_CONTAINER" 2>/dev/null | cut -d'.' -f1)
-                    local mtp_uptime="unknown"
-                    if [ -n "$mtp_started" ]; then
-                        local mtp_se=$(date -d "$mtp_started" +%s 2>/dev/null || echo 0)
-                        if [ "$mtp_se" -gt 0 ] 2>/dev/null; then
-                            local mtp_diff=$(( $(date +%s) - mtp_se ))
-                            local mtp_d=$((mtp_diff / 86400)) mtp_h=$(( (mtp_diff % 86400) / 3600 )) mtp_m=$(( (mtp_diff % 3600) / 60 ))
-                            [ "$mtp_d" -gt 0 ] && mtp_uptime="${mtp_d}d ${mtp_h}h ${mtp_m}m" || mtp_uptime="${mtp_h}h ${mtp_m}m"
-                        fi
-                    fi
-                    local mtp_msg="📱 *MTProxy (Telegram)*
-🟢 Status: Running
-⏱ Uptime: ${mtp_uptime}
-📊 Traffic: ↓ $(format_bytes $mtp_in) ↑ $(format_bytes $mtp_out)
-🔗 Port: ${MTPROXY_PORT} | Domain: ${MTPROXY_DOMAIN}
-
-_Use /tor\_mtproxy\_qr to get the proxy link and QR code._"
-                    telegram_send "$mtp_msg"
-                fi
-                ;;
-            /tor_mtproxy_qr|/tor_mtproxy_qr@*)
-                if [ "${MTPROXY_ENABLED:-false}" != "true" ]; then
-                    telegram_send "📱 MTProxy is not enabled."
-                elif ! is_mtproxy_running; then
-                    telegram_send "📱 MTProxy is not running. Start it first."
-                else
-                    # Send the link and QR code
-                    telegram_notify_mtproxy_started
-                fi
-                ;;
-            /tor_help|/tor_help@*)
-                telegram_send "📖 *Available Commands*
-/tor\_status — Full status report
-/tor\_peers — Current circuit count
-/tor\_uptime — Per-container uptime + 24h availability
-/tor\_containers — Per-container status
-/tor\_snowflake — Snowflake proxy details
-/tor\_unbounded — Unbounded (Lantern) proxy details
-/tor\_mtproxy — MTProxy (Telegram) proxy details
-/tor\_mtproxy\_qr — Get MTProxy link and QR code
-/tor\_restart\_N — Restart container N
-/tor\_stop\_N — Stop container N
-/tor\_start\_N — Start container N
-/tor\_help — Show this help
-
-_Shortcuts: /status /peers /uptime /containers /help_"
-                ;;
-            /*)
-                telegram_send "❓ Unknown command. Send /tor\_help for available commands."
-                ;;
-        esac
-    done <<< "$parsed"
-
-    [ "$max_id" -gt "$offset" ] 2>/dev/null && echo "$max_id" > "$offset_file"
+Shortcuts: /status /peers /uptime /containers /help"
+            ;;
+        *)
+            telegram_send_message "❓ Unknown command. Send /tor\\_help for available commands."
+            ;;
+    esac
 }
 
-# State variables
-cpu_breach=0
-ram_breach=0
-zero_peers_since=0
-last_alert_cpu=0
-last_alert_ram=0
-last_alert_down=0
-last_alert_peers=0
-last_rotation_ts=0
+# Wait up to 50 seconds for messages and answer them. Fails if Telegram cannot be reached.
+process_commands() {
+    local offset_file="$STATS_DIR/tg_offset" offset response parsed uid cmd
+    offset=$(read_number "$offset_file" 0)
+    response=$(telegram_api "getUpdates?offset=$((offset + 1))&limit=20&timeout=50&allowed_updates=%5B%22message%22%5D" --max-time 60) || return 1
+    [[ "$response" == *'"ok":true'* ]] || return 1
+    # The wait can take 50 seconds: use the settings of now. A file with a mistake changes nothing.
+    load_settings
+    [ "$TELEGRAM_ENABLED" = "true" ] || return 0
 
-# Ensure data directory exists
-mkdir -p "$INSTALL_DIR/relay_stats"
+    # One line per update: "id" or "id command". Only the configured chat may give commands.
+    parsed=$(TG_CHAT="$TELEGRAM_CHAT_ID" python3 -c '
+import json, os, re, sys
+for u in json.load(sys.stdin).get("result", []):
+    m = u.get("message") or {}
+    text = m.get("text") or ""
+    cmd = re.match(r"/[A-Za-z0-9_@]{1,64}", text)
+    ok = str((m.get("chat") or {}).get("id")) == os.environ["TG_CHAT"]
+    print(u["update_id"], cmd.group(0) if ok and cmd else "")
+' <<< "$response" 2>/dev/null) || return 1
 
-# Persist daily/weekly timestamps across restarts
-_ts_dir="$INSTALL_DIR/relay_stats"
-last_daily_ts=$(cat "$_ts_dir/.last_daily_ts" 2>/dev/null || echo 0)
-[ "$last_daily_ts" -eq "$last_daily_ts" ] 2>/dev/null || last_daily_ts=0
-last_weekly_ts=$(cat "$_ts_dir/.last_weekly_ts" 2>/dev/null || echo 0)
-[ "$last_weekly_ts" -eq "$last_weekly_ts" ] 2>/dev/null || last_weekly_ts=0
-last_report_ts=$(cat "$_ts_dir/.last_report_ts" 2>/dev/null || echo 0)
-[ "$last_report_ts" -eq "$last_report_ts" ] 2>/dev/null || last_report_ts=0
+    while read -r uid cmd; do
+        [[ "$uid" =~ ^[0-9]+$ ]] || continue
+        # First remember it, then run it: a command that fails must not come back for ever
+        echo "$uid" > "$offset_file"
+        [ -z "$cmd" ] || { tg_log "Command: $cmd"; run_command "$cmd"; }
+    done <<< "$parsed"
+}
 
-# Send startup confirmation
-tg_log "Telegram service started (interval=${TELEGRAM_INTERVAL:-6}h, start_hour=${TELEGRAM_START_HOUR:-0})"
-telegram_send "✅ *Telegram monitoring started*
-📬 Reports every ${TELEGRAM_INTERVAL:-6}h starting at ${TELEGRAM_START_HOUR:-0}:00
-🤖 Send /tor\_help for commands"
+# ── Start ──
+mkdir -p "$STATS_DIR"
+# Exit 1 so that systemd tries again
+load_settings || exit 1
+if [ "$TELEGRAM_ENABLED" != "true" ] || [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+    tg_log "Telegram is not set up or disabled"
+    exit 0
+fi
+
+cpu_breach=0 ram_breach=0 down_breach=0 zero_peers_since=0
+last_alert_cpu=0 last_alert_ram=0 last_alert_down=0 last_alert_peers=0
+last_minute_ts=0 last_snapshot_ts=0
+daily_due=false weekly_due=false report_due=false
+now_ts=$(date +%s)
+# The first summaries come after a full day and week, not at once
+last_daily_ts=$(read_number "$STATS_DIR/.last_daily_ts" "$now_ts"); echo "$last_daily_ts" > "$STATS_DIR/.last_daily_ts"
+last_weekly_ts=$(read_number "$STATS_DIR/.last_weekly_ts" "$now_ts"); echo "$last_weekly_ts" > "$STATS_DIR/.last_weekly_ts"
+last_report_ts=$(read_number "$STATS_DIR/.last_report_ts" 0)
+
+tg_log "Telegram service started (interval=${TELEGRAM_INTERVAL}h, start_hour=${TELEGRAM_START_HOUR})"
+# Not after every change of a setting, which also restarts the service
+if [ $((now_ts - $(read_number "$STATS_DIR/.last_hello_ts" 0))) -ge 600 ]; then
+    telegram_send_message "✅ *Telegram monitoring started*
+🤖 Send /tor\\_help for commands" && echo "$now_ts" > "$STATS_DIR/.last_hello_ts"
+fi
+command -v python3 >/dev/null || tg_log "python3 is not installed: bot commands do not work, reports do"
 
 while true; do
-    sleep 60
-
-    # Re-read settings (with validation)
-    if [ -f "$INSTALL_DIR/settings.conf" ]; then
-        if ! grep -vE '^\s*$|^\s*#|^[A-Za-z_][A-Za-z0-9_]*='\''[^'\'']*'\''$|^[A-Za-z_][A-Za-z0-9_]*=[0-9]+$|^[A-Za-z_][A-Za-z0-9_]*=(true|false)$' "$INSTALL_DIR/settings.conf" 2>/dev/null | grep -q .; then
-            source "$INSTALL_DIR/settings.conf"
-        fi
+    if ! command -v python3 >/dev/null; then
+        sleep 60
+    elif ! process_commands; then
+        sleep 30
     fi
 
-    # Exit if disabled
-    [ "$TELEGRAM_ENABLED" != "true" ] && exit 0
-    [ -z "$TELEGRAM_BOT_TOKEN" ] && exit 0
+    # On an unreadable file the last good settings stay in use
+    load_settings
+    [ "$TELEGRAM_ENABLED" = "true" ] && [ -n "$TELEGRAM_BOT_TOKEN" ] || exit 0
 
-    # Core per-minute tasks
-    process_commands
-    track_uptime
+    now_ts=$(date +%s)
+    [ $((now_ts - last_minute_ts)) -ge 60 ] || continue
+    last_minute_ts=$now_ts
     check_alerts
 
-    # Daily rotation check
-    now_ts=$(date +%s)
-    if [ $((now_ts - last_rotation_ts)) -ge 86400 ] 2>/dev/null; then
+    if [ $((now_ts - last_snapshot_ts)) -ge 3600 ]; then
+        last_snapshot_ts=$now_ts
+        record_snapshot
         rotate_cumulative_data
-        last_rotation_ts=$now_ts
     fi
-
-    # Daily summary
-    if [ "${TELEGRAM_DAILY_SUMMARY:-true}" = "true" ] && [ $((now_ts - last_daily_ts)) -ge 86400 ] 2>/dev/null; then
-        build_summary "Daily" 86400
+    # What is due stays due until Telegram has accepted it
+    if [ $((now_ts - last_daily_ts)) -ge 86400 ]; then
         last_daily_ts=$now_ts
-        echo "$now_ts" > "$_ts_dir/.last_daily_ts"
+        daily_due=$TELEGRAM_DAILY_SUMMARY
+        [ "$daily_due" = "true" ] || echo "$now_ts" > "$STATS_DIR/.last_daily_ts"
     fi
-
-    # Weekly summary
-    if [ "${TELEGRAM_WEEKLY_SUMMARY:-true}" = "true" ] && [ $((now_ts - last_weekly_ts)) -ge 604800 ] 2>/dev/null; then
-        build_summary "Weekly" 604800
+    if [ "$daily_due" = "true" ]; then
+        build_summary "Daily" 86400
+        [ $? -eq 2 ] || { daily_due=false; echo "$last_daily_ts" > "$STATS_DIR/.last_daily_ts"; }
+    fi
+    if [ $((now_ts - last_weekly_ts)) -ge 604800 ]; then
         last_weekly_ts=$now_ts
-        echo "$now_ts" > "$_ts_dir/.last_weekly_ts"
+        weekly_due=$TELEGRAM_WEEKLY_SUMMARY
+        [ "$weekly_due" = "true" ] || echo "$now_ts" > "$STATS_DIR/.last_weekly_ts"
+    fi
+    if [ "$weekly_due" = "true" ]; then
+        build_summary "Weekly" 604800
+        [ $? -eq 2 ] || { weekly_due=false; echo "$last_weekly_ts" > "$STATS_DIR/.last_weekly_ts"; }
     fi
 
-    # Regular periodic report (wall-clock aligned to start hour)
-    # Skip if all notification types are disabled (bot-only mode)
-    if [ "${TELEGRAM_ALERTS_ENABLED:-true}" = "true" ] || [ "${TELEGRAM_DAILY_SUMMARY:-true}" = "true" ] || [ "${TELEGRAM_WEEKLY_SUMMARY:-true}" = "true" ]; then
-    interval_hours=${TELEGRAM_INTERVAL:-6}
-    start_hour=${TELEGRAM_START_HOUR:-0}
-    interval_secs=$((interval_hours * 3600))
-    current_hour=$(date +%-H)
-    hour_diff=$(( (current_hour - start_hour + 24) % 24 ))
-    if [ "$interval_hours" -gt 0 ] && [ $((hour_diff % interval_hours)) -eq 0 ] 2>/dev/null; then
-        if [ $((now_ts - last_report_ts)) -ge $((interval_secs - 120)) ] 2>/dev/null; then
-            tg_log "Sending periodic report (interval=${interval_hours}h, hour=${current_hour})"
-            report=$(build_report)
-            telegram_send "$report"
-            record_snapshot
+    # Periodic report, aligned to the start hour. Not in bot-only mode.
+    if [ "$TELEGRAM_ALERTS_ENABLED" = "true" ] || [ "$TELEGRAM_DAILY_SUMMARY" = "true" ] || [ "$TELEGRAM_WEEKLY_SUMMARY" = "true" ]; then
+        current_hour=$((10#$(date +%H)))
+        hour_diff=$(( (current_hour - TELEGRAM_START_HOUR + 24) % 24 ))
+        # Less than the interval, or a report at 6:59 would skip the one at 12:00
+        if [ $((hour_diff % TELEGRAM_INTERVAL)) -eq 0 ] && [ $((now_ts - last_report_ts)) -ge $((TELEGRAM_INTERVAL * 3600 - 3540)) ] && [ $((now_ts / 3600)) -ne $((last_report_ts / 3600)) ]; then
             last_report_ts=$now_ts
-            echo "$now_ts" > "$_ts_dir/.last_report_ts"
+            report_due=true
+        fi
+        if [ "$report_due" = "true" ]; then
+            tg_log "Sending periodic report"
+            if telegram_send_message "$(telegram_build_report_text)"; then
+                report_due=false
+                echo "$last_report_ts" > "$STATS_DIR/.last_report_ts"
+            else
+                tg_log "Could not send the report. Trying again in a minute."
+            fi
         fi
     fi
-    fi
 done
+# End of script
 TGEOF
-
-    local escaped_dir=$(printf '%s\n' "$INSTALL_DIR" | sed 's/[&\\]/\\&/g')
-    sed "s#REPLACE_INSTALL_DIR#${escaped_dir}#g" "$INSTALL_DIR/torware-telegram.sh" > "$INSTALL_DIR/torware-telegram.sh.tmp" && mv "$INSTALL_DIR/torware-telegram.sh.tmp" "$INSTALL_DIR/torware-telegram.sh"
-    chmod 700 "$INSTALL_DIR/torware-telegram.sh"
+    } | install_generated_script "$INSTALL_DIR/torware-telegram.sh"
 }
 
 setup_telegram_service() {
-    telegram_generate_notify_script
-    if command -v systemctl &>/dev/null; then
-        cat > /etc/systemd/system/torware-telegram.service << EOF
-[Unit]
-Description=Torware Telegram Notifications
-After=network.target docker.service
-Requires=docker.service
-
-[Service]
-Type=simple
-ExecStart=/bin/bash $INSTALL_DIR/torware-telegram.sh
-Restart=on-failure
-RestartSec=30
-
-[Install]
-WantedBy=multi-user.target
-EOF
-        systemctl daemon-reload 2>/dev/null || true
-        systemctl enable torware-telegram.service 2>/dev/null || true
-        systemctl restart torware-telegram.service 2>/dev/null || true
-    fi
+    telegram_generate_notify_script || return 1
+    start_service_script torware-telegram "Torware Telegram Notifications" && return 0
+    log_warn "The Telegram service did not start. See: journalctl -u torware-telegram"
+    return 1
 }
 
 telegram_stop_notify() {
-    if command -v systemctl &>/dev/null && [ -f /etc/systemd/system/torware-telegram.service ]; then
-        systemctl stop torware-telegram.service 2>/dev/null || true
-    fi
+    stop_service_script torware-telegram
     # Clean up legacy PID-based loop if present
     if [ -f "$INSTALL_DIR/telegram_notify.pid" ]; then
         local pid=$(cat "$INSTALL_DIR/telegram_notify.pid" 2>/dev/null)
@@ -7487,28 +7168,25 @@ telegram_stop_notify() {
         fi
         rm -f "$INSTALL_DIR/telegram_notify.pid"
     fi
-    pkill -f "torware-telegram.sh" 2>/dev/null || true
 }
 
 telegram_start_notify() {
-    telegram_stop_notify
     if [ "$TELEGRAM_ENABLED" = "true" ] && [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
         setup_telegram_service
     fi
 }
 
 telegram_disable_service() {
-    if command -v systemctl &>/dev/null && [ -f /etc/systemd/system/torware-telegram.service ]; then
-        systemctl stop torware-telegram.service 2>/dev/null || true
-        systemctl disable torware-telegram.service 2>/dev/null || true
+    telegram_stop_notify
+    if has_systemd; then
+        systemctl disable torware-telegram.service &>/dev/null || true
     fi
-    pkill -f "torware-telegram.sh" 2>/dev/null || true
 }
 
 show_telegram_menu() {
     while true; do
         # Reload settings from disk to reflect any changes
-        load_settings
+        load_settings || return 1
         clear
         print_header
         if [ "$TELEGRAM_ENABLED" = "true" ] && [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
@@ -7568,12 +7246,6 @@ show_telegram_menu() {
                     ;;
                 2)
                     echo ""
-                    if [ "$_any_notif" != "true" ]; then
-                        # Bot-only mode — enable notifications first
-                        TELEGRAM_ALERTS_ENABLED=true
-                        TELEGRAM_DAILY_SUMMARY=true
-                        TELEGRAM_WEEKLY_SUMMARY=true
-                    fi
                     echo -e "  Select notification interval:"
                     echo -e "  1. Every 1 hour"
                     echo -e "  2. Every 3 hours"
@@ -7590,15 +7262,18 @@ show_telegram_menu() {
                         5) TELEGRAM_INTERVAL=24 ;;
                         *) echo -e "  ${RED}Invalid choice${NC}"; read -n 1 -s -r -p "  Press any key..." < /dev/tty || true; continue ;;
                     esac
+                    if [ "$_any_notif" != "true" ]; then
+                        # Bot-only mode — enable notifications
+                        TELEGRAM_ALERTS_ENABLED=true
+                        TELEGRAM_DAILY_SUMMARY=true
+                        TELEGRAM_WEEKLY_SUMMARY=true
+                    fi
                     echo ""
                     echo -e "  What hour should reports start? (0-23, e.g. 8 = 8:00 AM)"
                     echo -e "  Reports will repeat every ${TELEGRAM_INTERVAL}h from this hour."
                     read -p "  Start hour [0-23] (default ${TELEGRAM_START_HOUR:-0}): " shchoice < /dev/tty || true
-                    if [ -n "$shchoice" ] && [ "$shchoice" -ge 0 ] 2>/dev/null && [ "$shchoice" -le 23 ] 2>/dev/null; then
-                        TELEGRAM_START_HOUR=$shchoice
-                    fi
-                    save_settings
-                    telegram_start_notify
+                    [ -z "$shchoice" ] || set_telegram_start_hour "$shchoice" || log_warn "Invalid hour, keeping ${TELEGRAM_START_HOUR}"
+                    save_settings && telegram_start_notify
                     echo -e "  ${GREEN}✓ Reports every ${TELEGRAM_INTERVAL}h starting at ${TELEGRAM_START_HOUR:-0}:00${NC}"
                     read -n 1 -s -r -p "  Press any key..." < /dev/tty || true
                     ;;
@@ -7620,12 +7295,8 @@ show_telegram_menu() {
                         TELEGRAM_ALERTS_ENABLED=true
                         echo -e "  ${GREEN}✓ Alerts enabled${NC}"
                     fi
+                    # The bot keeps answering commands even with all notifications off
                     save_settings
-                    if [ "$TELEGRAM_ALERTS_ENABLED" = "true" ] || [ "${TELEGRAM_DAILY_SUMMARY:-true}" = "true" ] || [ "${TELEGRAM_WEEKLY_SUMMARY:-true}" = "true" ]; then
-                        telegram_start_notify
-                    else
-                        telegram_disable_service
-                    fi
                     read -n 1 -s -r -p "  Press any key..." < /dev/tty || true
                     ;;
                 6)
@@ -7637,11 +7308,6 @@ show_telegram_menu() {
                         echo -e "  ${GREEN}✓ Daily summary enabled${NC}"
                     fi
                     save_settings
-                    if [ "${TELEGRAM_ALERTS_ENABLED:-true}" = "true" ] || [ "$TELEGRAM_DAILY_SUMMARY" = "true" ] || [ "${TELEGRAM_WEEKLY_SUMMARY:-true}" = "true" ]; then
-                        telegram_start_notify
-                    else
-                        telegram_disable_service
-                    fi
                     read -n 1 -s -r -p "  Press any key..." < /dev/tty || true
                     ;;
                 7)
@@ -7653,11 +7319,6 @@ show_telegram_menu() {
                         echo -e "  ${GREEN}✓ Weekly summary enabled${NC}"
                     fi
                     save_settings
-                    if [ "${TELEGRAM_ALERTS_ENABLED:-true}" = "true" ] || [ "${TELEGRAM_DAILY_SUMMARY:-true}" = "true" ] || [ "$TELEGRAM_WEEKLY_SUMMARY" = "true" ]; then
-                        telegram_start_notify
-                    else
-                        telegram_disable_service
-                    fi
                     read -n 1 -s -r -p "  Press any key..." < /dev/tty || true
                     ;;
                 8)
@@ -7670,9 +7331,6 @@ show_telegram_menu() {
                     read -p "  New label: " new_label < /dev/tty || true
                     TELEGRAM_SERVER_LABEL="${new_label}"
                     save_settings
-                    if [ "${TELEGRAM_ALERTS_ENABLED:-true}" = "true" ] || [ "${TELEGRAM_DAILY_SUMMARY:-true}" = "true" ] || [ "${TELEGRAM_WEEKLY_SUMMARY:-true}" = "true" ]; then
-                        telegram_start_notify
-                    fi
                     local display_label="${TELEGRAM_SERVER_LABEL:-$(hostname 2>/dev/null || echo 'unknown')}"
                     echo -e "  ${GREEN}✓ Server label set to: ${display_label}${NC}"
                     read -n 1 -s -r -p "  Press any key..." < /dev/tty || true
@@ -7725,9 +7383,9 @@ show_telegram_menu() {
                 0) return ;;
             esac
         else
-            # Not configured — run wizard
+            # Not configured — run wizard. Its settings are only there after success.
             telegram_setup_wizard
-            return
+            return 0
         fi
     done
 }
@@ -7737,13 +7395,16 @@ show_telegram_menu() {
 #═══════════════════════════════════════════════════════════════════════
 
 show_fingerprint() {
-    load_settings
-    local count=${CONTAINER_COUNT:-1}
+    load_settings || return 1
+    if [ -z "$(relay_ids)" ]; then
+        log_info "Proxy-only mode: there is no relay, so there is no fingerprint."
+        return 0
+    fi
 
     echo ""
     echo -e "${CYAN}  Relay Fingerprints:${NC}"
     echo ""
-    for i in $(seq 1 $count); do
+    for i in $(relay_ids); do
         local fp=$(get_tor_fingerprint $i)
         local cname=$(get_container_name $i)
         local c_rtype=$(get_container_relay_type $i)
@@ -7757,12 +7418,12 @@ show_fingerprint() {
 }
 
 show_bridge_line() {
-    load_settings
+    load_settings || return 1
 
-    # Check if any container is a bridge
-    local count=${CONTAINER_COUNT:-1}
+    # Check if any container is a bridge ($1: only this one)
+    local ids="${1:-$(relay_ids)}"
     local any_bridge=false
-    for i in $(seq 1 $count); do
+    for i in $ids; do
         [ "$(get_container_relay_type $i)" = "bridge" ] && any_bridge=true
     done
     if [ "$any_bridge" = "false" ]; then
@@ -7773,11 +7434,15 @@ show_bridge_line() {
     echo ""
     echo -e "${CYAN}  Bridge Lines (share these with users who need to bypass censorship):${NC}"
     echo ""
-    for i in $(seq 1 $count); do
+    for i in $ids; do
         # Skip non-bridge containers
         [ "$(get_container_relay_type $i)" != "bridge" ] && continue
-        local bl=$(get_bridge_line $i)
         local cname=$(get_container_name $i)
+        if ! container_running "$cname"; then
+            echo -e "    ${BOLD}$cname:${NC} ${RED}stopped${NC} (start it with: torware start)"
+            continue
+        fi
+        local bl=$(get_bridge_line $i)
         if [ -n "$bl" ]; then
             echo -e "    ${BOLD}$cname:${NC}"
             echo -e "    ${GREEN}$bl${NC}"
@@ -7792,6 +7457,8 @@ show_bridge_line() {
             echo -e "    ${BOLD}$cname:${NC} ${DIM}(not yet available - relay may still be bootstrapping)${NC}"
         fi
     done
+    echo -e "  ${DIM}It only works if the ports are open in your firewall and router. Test that with: torware reachable${NC}"
+    echo ""
 }
 
 #═══════════════════════════════════════════════════════════════════════
@@ -7801,25 +7468,34 @@ show_bridge_line() {
 uninstall() {
     echo ""
     echo -e "${RED}╔═════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${RED}║                     UNINSTALL TORWARE                     ║${NC}"
+    echo -e "${RED}║                     UNINSTALL TORWARE                       ║${NC}"
     echo -e "${RED}╠═════════════════════════════════════════════════════════════╣${NC}"
-    echo -e "${RED}║                                                           ║${NC}"
-    echo -e "${RED}║  This will remove:                                        ║${NC}"
-    echo -e "${RED}║  • All containers (Tor, Snowflake, Unbounded, MTProxy)    ║${NC}"
-    echo -e "${RED}║  • All Docker volumes (relay data & keys)                 ║${NC}"
-    echo -e "${RED}║  • Systemd/OpenRC services                                ║${NC}"
-    echo -e "${RED}║  • Configuration files in /opt/torware                    ║${NC}"
-    echo -e "${RED}║  • Management CLI (/usr/local/bin/torware)                ║${NC}"
-    echo -e "${RED}║                                                           ║${NC}"
-    echo -e "${RED}║  Docker itself will NOT be removed.                       ║${NC}"
-    echo -e "${RED}║                                                           ║${NC}"
+    echo -e "${RED}║                                                             ║${NC}"
+    echo -e "${RED}║  This will remove:                                          ║${NC}"
+    echo -e "${RED}║  • All containers (Tor, Snowflake, Unbounded, MTProxy)      ║${NC}"
+    echo -e "${RED}║  • All Docker volumes (relay data & keys)                   ║${NC}"
+    echo -e "${RED}║  • Systemd/OpenRC services                                  ║${NC}"
+    echo -e "${RED}║  • $(printf '%-57s' "Configuration, statistics and backups ($INSTALL_DIR)")║${NC}"
+    echo -e "${RED}║  • Management CLI (/usr/local/bin/torware)                  ║${NC}"
+    echo -e "${RED}║                                                             ║${NC}"
+    echo -e "${RED}║  Docker itself will NOT be removed.                         ║${NC}"
+    echo -e "${RED}║                                                             ║${NC}"
     echo -e "${RED}╚═════════════════════════════════════════════════════════════╝${NC}"
     echo ""
 
     read -p "  Type 'yes' to confirm uninstall: " confirm < /dev/tty || true
     if [ "$confirm" != "yes" ]; then
         log_info "Uninstall cancelled."
-        return 0
+        return 1
+    fi
+
+    # Without Docker the containers would stay, and come back with it
+    if command -v docker &>/dev/null && ! docker info &>/dev/null; then
+        start_docker_daemon
+        if ! wait_for_docker; then
+            log_error "Docker does not respond, so the containers cannot be removed. Start Docker and try again."
+            return 1
+        fi
     fi
 
     # Offer to keep backups
@@ -7835,17 +7511,10 @@ uninstall() {
     echo ""
     log_info "Uninstalling Torware..."
 
-    # Detect systemd if not already set (cli_main skips detect_os)
-    if [ -z "$HAS_SYSTEMD" ]; then
-        if command -v systemctl &>/dev/null && [ -d /run/systemd/system ]; then
-            HAS_SYSTEMD=true
-        else
-            HAS_SYSTEMD=false
-        fi
-    fi
-
     # Stop services
-    if [ "$HAS_SYSTEMD" = "true" ]; then
+    stop_tracker_service
+    telegram_stop_notify
+    if has_systemd; then
         systemctl stop torware 2>/dev/null || true
         systemctl disable torware 2>/dev/null || true
         rm -f /etc/systemd/system/torware.service
@@ -7864,60 +7533,68 @@ uninstall() {
         service torware stop 2>/dev/null || true
         if command -v update-rc.d &>/dev/null; then
             update-rc.d torware remove 2>/dev/null || true
+        elif command -v chkconfig &>/dev/null; then
+            chkconfig --del torware 2>/dev/null || true
         fi
         rm -f /etc/init.d/torware
     fi
 
-    # Kill any lingering service processes
-    pkill -f "torware-tracker.sh" 2>/dev/null || true
-    pkill -f "torware-telegram.sh" 2>/dev/null || true
-
     # Stop and remove containers (always check 1-5 to catch orphaned containers)
     for i in $(seq 1 5); do
         local cname=$(get_container_name $i)
-        docker stop --timeout 30 "$cname" 2>/dev/null || true
-        docker rm -f "$cname" 2>/dev/null || true
+        docker stop -t 35 "$cname" &>/dev/null || true
+        docker rm -f "$cname" &>/dev/null || true
     done
 
     # Remove volumes
     for i in $(seq 1 5); do
         local vname=$(get_volume_name $i)
-        docker volume rm "$vname" 2>/dev/null || true
+        docker volume rm "$vname" &>/dev/null || true
     done
+
+    # WebTunnel bridge and its web server
+    remove_webtunnel_containers
+    docker rm -f torware-reach &>/dev/null || true
+    docker volume rm "$(get_volume_name webtunnel)" torware-web &>/dev/null || true
 
     # Stop and remove Snowflake (check up to 2 for orphaned instances)
     for _sfi in 1 2; do
         local _sfn=$(get_snowflake_name $_sfi)
         local _sfv=$(get_snowflake_volume $_sfi)
-        docker stop --timeout 10 "$_sfn" 2>/dev/null || true
-        docker rm -f "$_sfn" 2>/dev/null || true
-        docker volume rm "$_sfv" 2>/dev/null || true
+        is_own_container "$_sfn" || continue
+        docker stop -t 10 "$_sfn" &>/dev/null || true
+        docker rm -f "$_sfn" &>/dev/null || true
+        docker volume rm "$_sfv" &>/dev/null || true
     done
 
-    # Stop and remove Unbounded
-    docker stop --timeout 10 "$UNBOUNDED_CONTAINER" 2>/dev/null || true
-    docker rm -f "$UNBOUNDED_CONTAINER" 2>/dev/null || true
-    docker volume rm "$UNBOUNDED_VOLUME" 2>/dev/null || true
-
-    # Stop and remove MTProxy
-    docker stop --timeout 10 "$MTPROXY_CONTAINER" 2>/dev/null || true
-    docker rm -f "$MTPROXY_CONTAINER" 2>/dev/null || true
+    # Stop and remove Unbounded and MTProxy
+    for _sfn in "$UNBOUNDED_CONTAINER" "$MTPROXY_CONTAINER"; do
+        is_own_container "$_sfn" || continue
+        docker stop -t 10 "$_sfn" &>/dev/null || true
+        docker rm -f "$_sfn" &>/dev/null || true
+    done
+    docker volume rm "$UNBOUNDED_VOLUME" &>/dev/null || true
 
     # Remove images
-    docker rmi "$BRIDGE_IMAGE" 2>/dev/null || true
-    docker rmi "$RELAY_IMAGE" 2>/dev/null || true
-    docker rmi "$SNOWFLAKE_IMAGE" 2>/dev/null || true
-    docker rmi "$UNBOUNDED_IMAGE" 2>/dev/null || true
-    docker rmi "$MTPROXY_IMAGE" 2>/dev/null || true
+    docker rmi "$BRIDGE_IMAGE" &>/dev/null || true
+    docker rmi "$RELAY_IMAGE" &>/dev/null || true
+    docker rmi "$SNOWFLAKE_IMAGE" &>/dev/null || true
+    docker rmi "$UNBOUNDED_IMAGE" &>/dev/null || true
+    docker rmi "$MTPROXY_IMAGE" &>/dev/null || true
+    docker rmi "$WEBTUNNEL_IMAGE" "$WEBTUNNEL_WEB_IMAGE" &>/dev/null || true
 
-    # Remove files
+    # Remove our own files only: INSTALL_DIR can be a folder with other things in it
+    rm -f "${INSTALL_DIR:?}"/{settings.conf,torware,torware-tracker.sh,torware-telegram.sh,telegram_notify.pid}
+    rm -f "${CONTAINERS_DIR:?}"/relay-[1-5]/torrc "${INSTALL_DIR:?}/mtproxy/config.toml" "${INSTALL_DIR:?}/webtunnel/Caddyfile"
+    rmdir "$CONTAINERS_DIR"/relay-[1-5] "$CONTAINERS_DIR" "$INSTALL_DIR/mtproxy" "$INSTALL_DIR/webtunnel/site" "$INSTALL_DIR/webtunnel" 2>/dev/null
+    rm -rf "${STATS_DIR:?}"
     if [ "$keep_backups" = "true" ]; then
-        # Remove everything except backups
-        find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 ! -name backups -exec rm -rf {} + 2>/dev/null || true
         log_info "Backups preserved in $BACKUP_DIR"
     else
-        rm -rf "$INSTALL_DIR"
+        rm -f "${BACKUP_DIR:?}"/tor_keys_*.tar.gz
+        rmdir "$BACKUP_DIR" 2>/dev/null
     fi
+    rmdir "$INSTALL_DIR" 2>/dev/null || [ "$keep_backups" = "true" ] || log_info "$INSTALL_DIR has other files in it and was kept."
 
     rm -f /usr/local/bin/torware
 
@@ -7935,7 +7612,7 @@ uninstall() {
 #═══════════════════════════════════════════════════════════════════════
 
 show_logs() {
-    load_settings
+    load_settings || return 1
     local count=${CONTAINER_COUNT:-1}
 
     echo ""
@@ -7966,16 +7643,26 @@ show_logs() {
         echo -e "    ${GREEN}${_opt}.${NC} ${MTPROXY_CONTAINER} (Telegram proxy)"
         _opt=$((_opt + 1))
     fi
+    local _wt_opt=""
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+        _wt_opt=$_opt
+        echo -e "    ${GREEN}${_opt}.${NC} ${WEBTUNNEL_CONTAINER} (WebTunnel bridge)"
+        [ "$WEBTUNNEL_WEB" = "own" ] || echo -e "    ${GREEN}$((_opt + 1)).${NC} ${WEBTUNNEL_WEB_CONTAINER} (web server of WebTunnel)"
+    fi
     echo -e "    ${GREEN}0.${NC} ← Back"
     echo ""
     read -p "  choice: " choice < /dev/tty || return
 
-    [ "$choice" = "0" ] && return
+    [ "$choice" = "0" ] && return 0
 
     local cname=""
     local _sf_start=$((count + 1))
     local _sf_end=$((count + ${SNOWFLAKE_COUNT:-1}))
-    if [ -n "$_mtp_opt" ] && [ "$choice" = "$_mtp_opt" ] 2>/dev/null; then
+    if [ -n "$_wt_opt" ] && [ "$choice" = "$_wt_opt" ]; then
+        cname="$WEBTUNNEL_CONTAINER"
+    elif [ -n "$_wt_opt" ] && [ "$choice" = "$((_wt_opt + 1))" ] && [ "$WEBTUNNEL_WEB" != "own" ]; then
+        cname="$WEBTUNNEL_WEB_CONTAINER"
+    elif [ -n "$_mtp_opt" ] && [ "$choice" = "$_mtp_opt" ] 2>/dev/null; then
         cname="$MTPROXY_CONTAINER"
     elif [ -n "$_ub_opt" ] && [ "$choice" = "$_ub_opt" ] 2>/dev/null; then
         cname="$UNBOUNDED_CONTAINER"
@@ -7986,16 +7673,21 @@ show_logs() {
         cname=$(get_container_name $choice)
     else
         log_warn "Invalid choice"
-        return
+        return 1
+    fi
+    if ! container_exists "$cname"; then
+        log_warn "$cname does not exist. Create it with: torware start"
+        return 1
     fi
 
-    log_info "Streaming logs for $cname (Ctrl+C to return to menu)..."
+    log_info "Streaming logs for $cname (Ctrl+C to stop)..."
     # Trap SIGINT so it doesn't propagate to the parent menu
     trap 'true' INT
     docker logs -f --tail 50 "$cname" 2>&1 || true
     trap - INT
     echo ""
     log_info "Log stream ended."
+    return 0
 }
 
 #═══════════════════════════════════════════════════════════════════════
@@ -8003,42 +7695,58 @@ show_logs() {
 #═══════════════════════════════════════════════════════════════════════
 
 show_version() {
-    load_settings
     echo -e "  Torware v${VERSION}"
+    [ "$EUID" -eq 0 ] && [ -f "$INSTALL_DIR/settings.conf" ] || return 0
+    load_settings || return 1
+    local i image images=""
     for i in $(seq 1 ${CONTAINER_COUNT:-1}); do
-        local image=$(get_docker_image $i)
-        local digest
-        digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$image" 2>/dev/null || echo "unknown")
-        local rtype=$(get_container_relay_type $i)
-        echo -e "  Container $i ($rtype): $image"
-        echo -e "    Digest: ${digest}"
+        images+="Relay $i ($(get_container_relay_type $i))|$(get_docker_image $i)"$'\n'
     done
+    [ "$SNOWFLAKE_ENABLED" = "true" ] && images+="Snowflake|$SNOWFLAKE_IMAGE"$'\n'
+    [ "$UNBOUNDED_ENABLED" = "true" ] && images+="Unbounded|$UNBOUNDED_IMAGE"$'\n'
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+        images+="WebTunnel|$WEBTUNNEL_IMAGE"$'\n'
+        [ "$WEBTUNNEL_WEB" = "own" ] || images+="WebTunnel web server|$WEBTUNNEL_WEB_IMAGE"$'\n'
+    fi
+    [ "$MTPROXY_ENABLED" = "true" ] && images+="MTProxy|$MTPROXY_IMAGE"$'\n'
+    while IFS='|' read -r i image; do
+        [ -n "$image" ] || continue
+        echo -e "  $i: $image"
+        # Images that were built here have no registry digest
+        echo -e "    ${DIM}$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}' "$image" 2>/dev/null || echo "not downloaded")${NC}"
+    done <<< "$images"
 }
 
 show_help() {
     echo ""
     echo -e "${CYAN}  Torware v${VERSION}${NC}"
     echo ""
-    echo -e "  ${BOLD}Usage:${NC} torware <command>"
+    echo -e "  ${BOLD}Install:${NC} sudo bash torware.sh [--force]    ${DIM}(--force: reinstall without asking)${NC}"
+    echo -e "  ${BOLD}Usage:${NC}   sudo torware <command>"
     echo ""
     echo -e "  ${BOLD}Commands:${NC}"
     echo -e "    ${GREEN}menu${NC}          Open interactive management menu"
-    echo -e "    ${GREEN}status${NC}        Show relay status"
+    echo -e "    ${GREEN}status${NC}        Show relay and proxy status"
     echo -e "    ${GREEN}dashboard${NC}     Live TUI dashboard (auto-refresh)"
     echo -e "    ${GREEN}stats${NC}         Advanced stats with country charts"
-    echo -e "    ${GREEN}peers${NC}         Live circuits by country"
-    echo -e "    ${GREEN}start${NC}         Start all relay containers"
-    echo -e "    ${GREEN}stop${NC}          Stop all relay containers"
-    echo -e "    ${GREEN}restart${NC}       Restart all relay containers"
+    echo -e "    ${GREEN}peers${NC}         Live connections by country"
+    echo -e "    ${GREEN}graphs${NC}        Traffic per hour, last 24 hours"
+    echo -e "    ${GREEN}start${NC}         Start everything (applies changed settings)"
+    echo -e "    ${GREEN}stop${NC}          Stop everything (relays and proxies)"
+    echo -e "    ${GREEN}restart${NC}       Recreate and start everything"
+    echo -e "    ${GREEN}update${NC}        Update Torware and its Docker images"
     echo -e "    ${GREEN}logs${NC}          Stream container logs"
-    echo -e "    ${GREEN}health${NC}        Run health diagnostics"
+    echo -e "    ${GREEN}health${NC}        Check the relays and proxies"
+    echo -e "    ${GREEN}doctor${NC}        Check the whole system (disk, Docker, network, ports)"
+    echo -e "    ${GREEN}reachable${NC}     Test from outside whether people can reach this server"
     echo -e "    ${GREEN}fingerprint${NC}   Show relay fingerprint(s)"
     echo -e "    ${GREEN}bridge-line${NC}   Show bridge line(s) for sharing"
     echo -e "    ${GREEN}backup${NC}        Backup relay identity keys"
     echo -e "    ${GREEN}restore${NC}       Restore relay keys from backup"
-    echo -e "    ${GREEN}snowflake${NC}     Toggle/manage Snowflake proxy"
-    echo -e "    ${GREEN}unbounded${NC}     Toggle/manage Unbounded (Lantern) proxy"
-    echo -e "    ${GREEN}mtproxy${NC}       Toggle/manage MTProxy (Telegram) proxy"
+    echo -e "    ${GREEN}snowflake${NC}     Show Snowflake proxy status"
+    echo -e "    ${GREEN}unbounded${NC}     Show Unbounded (Lantern) proxy status"
+    echo -e "    ${GREEN}webtunnel${NC}     Manage the WebTunnel bridge (looks like a website)"
+    echo -e "    ${GREEN}mtproxy${NC}       Manage MTProxy (Telegram) proxy"
     echo -e "    ${GREEN}version${NC}       Show version info"
     echo -e "    ${GREEN}uninstall${NC}     Remove Torware"
     echo ""
@@ -8058,7 +7766,7 @@ show_about() {
         echo "═══════════════════════════════════════════════════════════════"
         echo -e "${NC}"
         echo -e "    ${GREEN}1.${NC} 🧅 What is Tor?"
-        echo -e "    ${GREEN}2.${NC} 🌉 Bridge Relays (obfs4)"
+        echo -e "    ${GREEN}2.${NC} 🌉 Bridge Relays (obfs4, WebTunnel)"
         echo -e "    ${GREEN}3.${NC} 🔁 Middle Relays"
         echo -e "    ${GREEN}4.${NC} 🚪 Exit Relays"
         echo -e "    ${GREEN}5.${NC} ❄  Snowflake Proxy"
@@ -8095,7 +7803,7 @@ show_about() {
                 echo -e "  • Ordinary people who value their privacy"
                 echo -e "  • Researchers studying censorship and surveillance"
                 echo ""
-                echo -e "  ${BOLD}The Tor network consists of ~7,000 relays run by volunteers"
+                echo -e "  ${BOLD}The Tor network consists of many thousands of relays run by volunteers"
                 echo -e "  worldwide. By running Torware, you are one of them.${NC}"
                 ;;
             2)
@@ -8106,27 +7814,34 @@ show_about() {
                 echo -e "  users in countries that block access to known Tor relays."
                 echo ""
                 echo -e "  ${BOLD}How bridges work:${NC}"
-                echo -e "  • Bridge addresses are distributed privately via BridgeDB"
+                echo -e "  • Bridge addresses are distributed privately by the Tor Project"
                 echo -e "  • Users request bridges via bridges.torproject.org or email"
                 echo -e "  • The obfs4 pluggable transport disguises Tor traffic to look"
                 echo -e "    like random data, making it hard to detect and block"
                 echo ""
                 echo -e "  ${BOLD}What happens when you run a bridge:${NC}"
                 echo -e "  • Your IP is NOT published in the public Tor consensus"
-                echo -e "  • BridgeDB distributes your bridge line to users who need it"
+                echo -e "  • The Tor Project hands your bridge line to users who need it"
                 echo -e "  • It can take ${YELLOW}hours to days${NC} for clients to find your bridge"
                 echo -e "  • You help users in censored regions bypass internet blocks"
                 echo ""
                 echo -e "  ${BOLD}Bridge is the safest relay type to run.${NC} Your IP stays"
                 echo -e "  unlisted and you only serve as an entry point, never an exit."
                 echo ""
+                echo -e "  ${BOLD}WebTunnel bridges:${NC}"
+                echo -e "  Some censors block everything that looks like random data, and with"
+                echo -e "  it obfs4. A WebTunnel bridge hides inside a real HTTPS website, so"
+                echo -e "  blocking it means blocking normal web traffic. It needs a domain"
+                echo -e "  name and the TCP ports 80 and 443. Enable it in the main menu ('w')."
+                echo -e "  To make the website look real, put your own pages in:"
+                echo -e "    ${CYAN}${INSTALL_DIR}/webtunnel/site${NC}"
                 echo ""
                 echo -e "  ${BOLD}🏠 Running from home? Port forwarding required:${NC}"
                 echo -e "  Your router blocks incoming connections by default. You must"
                 echo -e "  forward these ports in your router settings:"
                 echo ""
                 echo -e "    ${GREEN}ORPort (9001 TCP)${NC}  → your server's local IP"
-                echo -e "    ${GREEN}obfs4  (9002 TCP)${NC}  → your server's local IP"
+                echo -e "    ${GREEN}obfs4  (9100 TCP)${NC}  → your server's local IP"
                 echo ""
                 echo -e "  How: Log into your router (usually 192.168.1.1 or 10.0.0.1),"
                 echo -e "  find 'Port Forwarding' and add both TCP port forwards."
@@ -8137,18 +7852,16 @@ show_about() {
                 echo -e "  NAT traversal automatically.${NC}"
                 echo ""
                 echo -e "  ${BOLD}🕐 Bridge line availability:${NC}"
-                echo -e "  After starting, your bridge line (option 'b' in the menu) will"
-                echo -e "  show 'not yet available' until Tor completes these steps:"
-                echo -e "  1. Bootstrap to 100% and self-test ORPort reachability"
-                echo -e "  2. Publish descriptor to bridge authority"
-                echo -e "  3. Get included in BridgeDB for distribution"
-                echo -e "  This process takes ${YELLOW}a few hours to 1-2 days${NC}. You can verify"
-                echo -e "  progress with Health Check (option 8) — look for a valid"
-                echo -e "  fingerprint and 'ORPort reachable' in your Tor logs."
-                echo -e "  Once the bridge line appears, share it with users who need"
-                echo -e "  to bypass censorship — or let BridgeDB distribute it."
+                echo -e "  Your bridge line (option 'b' in the menu) appears within a"
+                echo -e "  minute of the first start. It works as soon as both ports are"
+                echo -e "  reachable from the internet, and you can share it yourself."
+                echo -e "  The Tor Project starts to hand it out after:"
+                echo -e "  1. Tor's self-test finds the ORPort reachable"
+                echo -e "  2. The bridge has reported to the bridge authority"
+                echo -e "  This takes ${YELLOW}a few hours to 1-2 days${NC}. To test the ports now, run"
+                echo -e "  'torware reachable'."
                 echo ""
-                echo -e "  ${DIM}Docker image: thetorproject/obfs4-bridge${NC}"
+                echo -e "  ${DIM}Docker images: thetorproject/obfs4-bridge, thetorproject/webtunnel-bridge${NC}"
                 ;;
             3)
                 echo -e "${CYAN}═══ Middle Relays ═══${NC}"
@@ -8224,7 +7937,7 @@ show_about() {
                 echo -e "  • ${YELLOW}restricted${NC}   — OK. Uses TURN relay for some connections."
                 echo -e "  • ${RED}unknown${NC}      — May have connectivity issues."
                 echo ""
-                echo -e "  ${BOLD}Resource usage:${NC} Very lightweight (0.5 CPU, 128MB RAM)."
+                echo -e "  ${BOLD}Resource usage:${NC} Light. Limited to 1.5 CPU and 512MB-1GB RAM by default."
                 echo -e "  Can run safely alongside any relay type."
                 ;;
             6)
@@ -8249,7 +7962,7 @@ show_about() {
                 echo -e "  ${BOLD}Key differences from Snowflake:${NC}"
                 echo -e "  • Snowflake serves the ${CYAN}Tor${NC} network; Unbounded serves ${CYAN}Lantern${NC}"
                 echo -e "  • Unbounded multiplexes many users on a single instance"
-                echo -e "  • Uses ${GREEN}--network host${NC} for WebRTC NAT traversal (no port forwarding)"
+                echo -e "  • WebRTC handles NAT traversal (no port forwarding)"
                 echo -e "  • Built from source (Go) — Docker image is compiled on first run"
                 echo ""
                 echo -e "  ${BOLD}Resource usage:${NC} Very lightweight (0.5 CPU, 256MB RAM)."
@@ -8293,13 +8006,13 @@ show_about() {
                 echo -e "  • ${GREEN}Anti-replay${NC} — Prevents replay attacks (built-in)"
                 echo ""
                 echo -e "  ${BOLD}You are NOT an exit point.${NC} Your proxy forwards traffic to"
-                echo -e "  Telegram's servers. Users' actual messages are end-to-end"
-                echo -e "  encrypted by Telegram — you cannot read them."
+                echo -e "  Telegram's servers. The connection between the app and Telegram"
+                echo -e "  is encrypted — you cannot read the messages."
                 echo ""
                 echo -e "  ${BOLD}Resource usage:${NC} Very lightweight (0.5 CPU, 128MB RAM)."
                 echo -e "  Can run safely alongside any relay type and other proxies."
                 echo ""
-                echo -e "  ${BOLD}Docker image:${NC} ${DIM}nineseconds/mtg:2${NC}"
+                echo -e "  ${BOLD}Docker image:${NC} ${DIM}${MTPROXY_IMAGE}${NC}"
                 ;;
             8)
                 echo -e "${CYAN}═══ How Tor Circuits Work ═══${NC}"
@@ -8339,9 +8052,7 @@ show_about() {
                 echo -e "  so circuits ≠ users. 9 circuits might be 3-5 users."
                 echo ""
                 echo -e "  ${BOLD}Connections:${NC}"
-                echo -e "  Number of OR (Onion Router) connections to other relays."
-                echo -e "  These are connections to Tor infrastructure (directory"
-                echo -e "  authorities, other relays), not direct user connections."
+                echo -e "  Open connections with other relays and with Tor users."
                 echo -e "  A new bridge with 15 connections is normal — most are"
                 echo -e "  Tor network overhead, not individual users."
                 echo ""
@@ -8352,9 +8063,9 @@ show_about() {
                 echo -e "  Low traffic (KB range) in the first hours is normal."
                 echo ""
                 echo -e "  ${BOLD}App CPU / RAM:${NC}"
-                echo -e "  Resource usage of your Tor container(s). CPU is normalized"
-                echo -e "  per-core (e.g. 0.33% of one core), with total vCPU usage"
-                echo -e "  shown in parentheses (e.g. 3.95% across all cores)."
+                echo -e "  Resource usage of your Tor container(s). CPU is the"
+                echo -e "  share of the whole machine, with the usage of a single core"
+                echo -e "  in parentheses (4 busy cores = 400% vCPU)."
                 echo ""
                 echo -e "  ${BOLD}Snowflake section:${NC}"
                 echo -e "  Connections: total clients matched to your proxy by the"
@@ -8371,7 +8082,8 @@ show_about() {
                 echo -e "  For Snowflake: countries of users you've proxied for."
                 echo ""
                 echo -e "  ${BOLD}Data Cap:${NC}"
-                echo -e "  If configured, shows Tor's AccountingMax usage. Tor will"
+                echo -e "  If configured, shows Tor's AccountingMax usage. The cap is per"
+                echo -e "  relay and counts download + upload. Tor will"
                 echo -e "  hibernate automatically when the cap is reached and resume"
                 echo -e "  at the start of the next accounting period."
                 echo ""
@@ -8379,7 +8091,7 @@ show_about() {
                 echo -e "  • First few minutes: 0 circuits, low KB traffic (just Tor overhead)"
                 echo -e "  • After 1-3 hours: a few circuits, some client countries appear"
                 echo -e "  • After 24 hours: steady circuits, growing country list"
-                echo -e "  • After days/weeks: stable traffic as BridgeDB distributes you"
+                echo -e "  • After days/weeks: stable traffic as your bridge gets distributed"
                 ;;
             10)
                 echo -e "${CYAN}═══ Legal & Safety Considerations ═══${NC}"
@@ -8430,17 +8142,20 @@ show_about() {
                 echo -e "  • Mixed types — Different relay types per container"
                 echo -e "  • Snowflake — Run a WebRTC proxy alongside your relay"
                 echo -e "  • Unbounded — Help Lantern network with WebRTC proxy"
+                echo -e "  • WebTunnel — Tor bridge that looks like a normal website"
                 echo -e "  • MTProxy — Telegram proxy with FakeTLS obfuscation"
                 echo -e "  • Live dashboard — Real-time stats from Tor's ControlPort"
                 echo -e "  • Country tracking — See where your traffic goes"
                 echo -e "  • Telegram alerts — Get notified about your relay"
                 echo -e "  • Backup/restore — Preserve your relay identity keys"
-                echo -e "  • Health checks — 15-point diagnostic system"
-                echo -e "  • Auto-start — Systemd service for boot persistence"
+                echo -e "  • Health checks — of the relays, proxies and the system"
+                echo -e "  • Reachability test — can people connect from outside?"
+                echo -e "  • Auto-start — Starts again after a reboot"
                 echo ""
                 echo -e "  ${BOLD}How it works:${NC}"
-                echo -e "  Torware manages Docker containers running official Tor images."
-                echo -e "  Each container gets a generated torrc config, unique ports,"
+                echo -e "  Torware manages Docker containers. Bridges and Snowflake use the"
+                echo -e "  Tor Project's images, middle and exit relays the community image"
+                echo -e "  osminogin/tor-simple. Each container gets its own ports"
                 echo -e "  and resource limits. Stats are collected via Tor's ControlPort"
                 echo -e "  protocol (port 9051+) using cookie authentication."
                 echo ""
@@ -8464,7 +8179,7 @@ show_about() {
 }
 
 show_menu() {
-    load_settings
+    load_settings || return 1
     local redraw=true
 
     while true; do
@@ -8480,15 +8195,15 @@ show_menu() {
         echo -e "    ${GREEN}2.${NC} 📈 Advanced Stats"
         echo -e "    ${GREEN}3.${NC} 🌍 Live Peers by Country"
         echo -e "    ${GREEN}4.${NC} 📜 View Logs"
-        echo -e "    ${GREEN}5.${NC} ▶  Start Relay"
-        echo -e "    ${GREEN}6.${NC} ⏹  Stop Relay"
-        echo -e "    ${GREEN}7.${NC} 🔄 Restart Relay"
+        echo -e "    ${GREEN}5.${NC} ▶  Start All"
+        echo -e "    ${GREEN}6.${NC} ⏹  Stop All"
+        echo -e "    ${GREEN}7.${NC} 🔄 Restart All"
         echo -e "    ${GREEN}8.${NC} 🔍 Health Check"
         echo -e "    ${GREEN}9.${NC} ⚙  Settings & Tools"
         echo -e "    ${GREEN}f.${NC} 🔑 Show Fingerprint(s)"
         # Show bridge option if any container is a bridge
         local _any_bridge=false
-        for _mi in $(seq 1 ${CONTAINER_COUNT:-1}); do
+        for _mi in $(relay_ids); do
             [ "$(get_container_relay_type $_mi)" = "bridge" ] && _any_bridge=true
         done
         if [ "$_any_bridge" = "true" ]; then
@@ -8511,6 +8226,14 @@ show_menu() {
             echo -e "    ${GREEN}u.${NC} 🌐 Unbounded Proxy (Lantern) [${_ub_label}]"
         else
             echo -e "    ${GREEN}u.${NC} 🌐 Enable Unbounded Proxy (Lantern)"
+        fi
+        # Show WebTunnel status
+        if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+            local _wt_label="${GREEN}Running${NC}"
+            is_webtunnel_running || _wt_label="${RED}Stopped${NC}"
+            echo -e "    ${GREEN}w.${NC} 🔗 WebTunnel Bridge [${_wt_label}]"
+        else
+            echo -e "    ${GREEN}w.${NC} 🔗 Enable WebTunnel Bridge (looks like a website)"
         fi
         # Show MTProxy status
         if [ "$MTPROXY_ENABLED" = "true" ]; then
@@ -8542,38 +8265,15 @@ show_menu() {
                 read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
                 ;;
             5)
-                start_relay
-                if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
-                    start_snowflake_container
-                fi
-                if [ "$UNBOUNDED_ENABLED" = "true" ]; then
-                    start_unbounded_container
-                fi
-                if [ "$MTPROXY_ENABLED" = "true" ]; then
-                    start_mtproxy_container
-                fi
+                start_all
                 read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
                 ;;
             6)
-                stop_relay
-                if [ "$RELAY_TYPE" = "none" ]; then
-                    stop_snowflake_container
-                    stop_unbounded_container
-                    stop_mtproxy_container
-                fi
+                stop_all
                 read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
                 ;;
             7)
-                restart_relay
-                if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
-                    restart_snowflake_container
-                fi
-                if [ "$UNBOUNDED_ENABLED" = "true" ]; then
-                    restart_unbounded_container
-                fi
-                if [ "$MTPROXY_ENABLED" = "true" ]; then
-                    restart_mtproxy_container
-                fi
+                restart_all
                 read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
                 ;;
             8)
@@ -8596,6 +8296,10 @@ show_menu() {
                     redraw=false
                 fi
                 ;;
+            w|W)
+                show_webtunnel_menu
+                read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
+                ;;
             s|S)
                 if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
                     echo ""
@@ -8605,7 +8309,7 @@ show_menu() {
                         local _sc=$(get_snowflake_cpus $_si)
                         local _sm=$(get_snowflake_memory $_si)
                         local _ss="${RED}Stopped${NC}"
-                        docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${_sn}$" && _ss="${GREEN}Running${NC}"
+                        container_running "$_sn" && _ss="${GREEN}Running${NC}"
                         echo -e "    ${_sn}: [${_ss}]  CPU: ${CYAN}${_sc}${NC}  RAM: ${CYAN}${_sm}${NC}"
                     done
                     echo ""
@@ -8626,14 +8330,12 @@ show_menu() {
                         2)
                             stop_snowflake_container
                             log_warn "Snowflake stopped but still enabled. It will restart on next 'torware start'. Use option 3 to disable permanently."
-                            read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
-                            echo ""
                             ;;
                         3)
-                            SNOWFLAKE_ENABLED="false"
                             stop_snowflake_container
-                            save_settings
-                            log_success "Snowflake disabled"
+                            for _si in 1 2; do docker rm -f "$(get_snowflake_name $_si)" &>/dev/null || true; done
+                            SNOWFLAKE_ENABLED="false"
+                            save_settings && log_success "Snowflake disabled"
                             ;;
                         4)
                             echo ""
@@ -8648,22 +8350,21 @@ show_menu() {
                                 read -p "    CPU cores [${_cur_cpu}]: " _sf_cpu < /dev/tty || true
                                 read -p "    RAM limit [${_cur_mem}]: " _sf_mem < /dev/tty || true
                                 if [ -n "$_sf_cpu" ]; then
-                                    if [[ "$_sf_cpu" =~ ^[0-9]+\.?[0-9]*$ ]]; then
+                                    if valid_cpus "$_sf_cpu"; then
                                         eval "SNOWFLAKE_CPUS_${_si}=\"$_sf_cpu\""
                                     else
                                         log_warn "Invalid CPU value, keeping ${_cur_cpu}"
                                     fi
                                 fi
                                 if [ -n "$_sf_mem" ]; then
-                                    if [[ "$_sf_mem" =~ ^[0-9]+[mMgG]$ ]]; then
+                                    if valid_memory "$_sf_mem"; then
                                         eval "SNOWFLAKE_MEMORY_${_si}=\"$(echo "$_sf_mem" | tr '[:upper:]' '[:lower:]')\""
                                     else
                                         log_warn "Invalid RAM value, keeping ${_cur_mem}"
                                     fi
                                 fi
                             done
-                            save_settings
-                            log_success "Snowflake limits updated"
+                            save_settings && log_success "Snowflake limits updated"
                             echo ""
                             read -p "  Restart Snowflake to apply? [Y/n] " _sf_rs < /dev/tty || true
                             if [[ ! "$_sf_rs" =~ ^[Nn]$ ]]; then
@@ -8686,21 +8387,20 @@ show_menu() {
                                 read -p "  RAM limit [${_def_mem}]: " _sf_mem < /dev/tty || true
                                 [ -z "$_sf_cpu" ] && _sf_cpu="$_def_cpu"
                                 [ -z "$_sf_mem" ] && _sf_mem="$_def_mem"
-                                if [[ "$_sf_cpu" =~ ^[0-9]+\.?[0-9]*$ ]]; then
+                                if valid_cpus "$_sf_cpu"; then
                                     eval "SNOWFLAKE_CPUS_${_new_idx}=\"$_sf_cpu\""
                                 else
                                     log_warn "Invalid CPU, using default ${_def_cpu}"
                                     eval "SNOWFLAKE_CPUS_${_new_idx}=\"$_def_cpu\""
                                 fi
-                                if [[ "$_sf_mem" =~ ^[0-9]+[mMgG]$ ]]; then
+                                if valid_memory "$_sf_mem"; then
                                     eval "SNOWFLAKE_MEMORY_${_new_idx}=\"$(echo "$_sf_mem" | tr '[:upper:]' '[:lower:]')\""
                                 else
                                     log_warn "Invalid RAM, using default ${_def_mem}"
                                     eval "SNOWFLAKE_MEMORY_${_new_idx}=\"$_def_mem\""
                                 fi
                                 SNOWFLAKE_COUNT=$_new_idx
-                                save_settings
-                                run_snowflake_container $_new_idx
+                                save_settings && run_snowflake_container $_new_idx
                             fi
                             ;;
                         6)
@@ -8709,16 +8409,14 @@ show_menu() {
                             else
                                 local _rm_idx=${SNOWFLAKE_COUNT}
                                 local _rm_name=$(get_snowflake_name $_rm_idx)
-                                docker stop --timeout 10 "$_rm_name" 2>/dev/null || true
-                                docker rm -f "$_rm_name" 2>/dev/null || true
-                                docker volume rm "$(get_snowflake_volume $_rm_idx)" 2>/dev/null || true
+                                docker stop -t 10 "$_rm_name" &>/dev/null || true
+                                docker rm -f "$_rm_name" &>/dev/null || true
+                                docker volume rm "$(get_snowflake_volume $_rm_idx)" &>/dev/null || true
                                 eval "SNOWFLAKE_CPUS_${_rm_idx}=''"
                                 eval "SNOWFLAKE_MEMORY_${_rm_idx}=''"
                                 SNOWFLAKE_COUNT=$((_rm_idx - 1))
                                 save_settings
                                 log_success "Removed $_rm_name (now running $SNOWFLAKE_COUNT instance(s))"
-                                read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
-                                echo ""
                             fi
                             ;;
                     esac
@@ -8737,10 +8435,9 @@ show_menu() {
                         read -p "  RAM limit [${_def_mem}]: " _sf_mem < /dev/tty || true
                         [ -z "$_sf_cpu" ] && _sf_cpu="$_def_cpu"
                         [ -z "$_sf_mem" ] && _sf_mem="$_def_mem"
-                        [[ "$_sf_cpu" =~ ^[0-9]+\.?[0-9]*$ ]] && SNOWFLAKE_CPUS_1="$_sf_cpu" || SNOWFLAKE_CPUS_1="$_def_cpu"
-                        [[ "$_sf_mem" =~ ^[0-9]+[mMgG]$ ]] && SNOWFLAKE_MEMORY_1="$(echo "$_sf_mem" | tr '[:upper:]' '[:lower:]')" || SNOWFLAKE_MEMORY_1="$_def_mem"
-                        save_settings
-                        run_snowflake_container 1
+                        valid_cpus "$_sf_cpu" && SNOWFLAKE_CPUS_1="$_sf_cpu" || SNOWFLAKE_CPUS_1="$_def_cpu"
+                        valid_memory "$_sf_mem" && SNOWFLAKE_MEMORY_1="$(echo "$_sf_mem" | tr '[:upper:]' '[:lower:]')" || SNOWFLAKE_MEMORY_1="$_def_mem"
+                        save_settings && run_snowflake_container 1
                     fi
                 fi
                 read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
@@ -8766,26 +8463,23 @@ show_menu() {
                         2)
                             stop_unbounded_container
                             log_warn "Unbounded stopped but still enabled. It will restart on next 'torware start'. Use option 3 to disable permanently."
-                            read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
-                            echo ""
                             ;;
                         3)
-                            UNBOUNDED_ENABLED="false"
                             stop_unbounded_container
-                            save_settings
-                            log_success "Unbounded disabled"
+                            docker rm -f "$UNBOUNDED_CONTAINER" &>/dev/null || true
+                            UNBOUNDED_ENABLED="false"
+                            save_settings && log_success "Unbounded disabled"
                             ;;
                         5)
                             echo ""
                             read -p "  Are you sure? This will remove the container, volume, and image. [y/N] " _ub_rm < /dev/tty || true
                             if [[ "$_ub_rm" =~ ^[Yy]$ ]]; then
-                                UNBOUNDED_ENABLED="false"
                                 stop_unbounded_container
-                                docker rm -f "$UNBOUNDED_CONTAINER" 2>/dev/null || true
-                                docker volume rm "$UNBOUNDED_VOLUME" 2>/dev/null || true
-                                docker rmi "$UNBOUNDED_IMAGE" 2>/dev/null || true
-                                save_settings
-                                log_success "Unbounded proxy fully removed"
+                                docker rm -f "$UNBOUNDED_CONTAINER" &>/dev/null || true
+                                docker volume rm "$UNBOUNDED_VOLUME" &>/dev/null || true
+                                docker rmi "$UNBOUNDED_IMAGE" &>/dev/null || true
+                                UNBOUNDED_ENABLED="false"
+                                save_settings && log_success "Unbounded proxy fully removed"
                             else
                                 log_info "Cancelled"
                             fi
@@ -8798,21 +8492,20 @@ show_menu() {
                             read -p "    CPU cores [${UNBOUNDED_CPUS:-0.5}]: " _ub_cpu < /dev/tty || true
                             read -p "    RAM limit [${UNBOUNDED_MEMORY:-256m}]: " _ub_mem < /dev/tty || true
                             if [ -n "$_ub_cpu" ]; then
-                                if [[ "$_ub_cpu" =~ ^[0-9]+\.?[0-9]*$ ]]; then
+                                if valid_cpus "$_ub_cpu"; then
                                     UNBOUNDED_CPUS="$_ub_cpu"
                                 else
                                     log_warn "Invalid CPU value, keeping ${UNBOUNDED_CPUS:-0.5}"
                                 fi
                             fi
                             if [ -n "$_ub_mem" ]; then
-                                if [[ "$_ub_mem" =~ ^[0-9]+[mMgG]$ ]]; then
+                                if valid_memory "$_ub_mem"; then
                                     UNBOUNDED_MEMORY="$(echo "$_ub_mem" | tr '[:upper:]' '[:lower:]')"
                                 else
                                     log_warn "Invalid RAM value, keeping ${UNBOUNDED_MEMORY:-256m}"
                                 fi
                             fi
-                            save_settings
-                            log_success "Unbounded limits updated"
+                            save_settings && log_success "Unbounded limits updated"
                             echo ""
                             read -p "  Restart Unbounded to apply? [Y/n] " _ub_rs < /dev/tty || true
                             if [[ ! "$_ub_rs" =~ ^[Nn]$ ]]; then
@@ -8834,10 +8527,9 @@ show_menu() {
                         read -p "  RAM limit [${_def_mem}]: " _ub_mem < /dev/tty || true
                         [ -z "$_ub_cpu" ] && _ub_cpu="$_def_cpu"
                         [ -z "$_ub_mem" ] && _ub_mem="$_def_mem"
-                        [[ "$_ub_cpu" =~ ^[0-9]+\.?[0-9]*$ ]] && UNBOUNDED_CPUS="$_ub_cpu" || UNBOUNDED_CPUS="$_def_cpu"
-                        [[ "$_ub_mem" =~ ^[0-9]+[mMgG]$ ]] && UNBOUNDED_MEMORY="$(echo "$_ub_mem" | tr '[:upper:]' '[:lower:]')" || UNBOUNDED_MEMORY="$_def_mem"
-                        save_settings
-                        run_unbounded_container
+                        valid_cpus "$_ub_cpu" && UNBOUNDED_CPUS="$_ub_cpu" || UNBOUNDED_CPUS="$_def_cpu"
+                        valid_memory "$_ub_mem" && UNBOUNDED_MEMORY="$(echo "$_ub_mem" | tr '[:upper:]' '[:lower:]')" || UNBOUNDED_MEMORY="$_def_mem"
+                        save_settings && run_unbounded_container
                     fi
                 fi
                 read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
@@ -8866,8 +8558,37 @@ show_menu() {
     done
 }
 
+# Bridges and public relays on one IP defeat the bridge. Returns 1 if the user declines.
+confirm_mixed_types() {
+    local new_type="$1" skip="$2" i t mixed=false answer=""
+    for i in $(seq 1 "${CONTAINER_COUNT:-0}"); do
+        [ "$i" = "$skip" ] && continue
+        t=$(get_container_relay_type "$i")
+        if [ "$t" = "bridge" ] && [ "$new_type" != "bridge" ]; then mixed=true; fi
+        if [ "$t" != "bridge" ] && [ "$new_type" = "bridge" ]; then mixed=true; fi
+    done
+    [ "$WEBTUNNEL_ENABLED" = "true" ] && [ "$new_type" != "bridge" ] && mixed=true
+    [ "$mixed" = "true" ] || return 0
+    echo ""
+    echo -e "  ${YELLOW}${BOLD}⚠  Bridge and public relay on the same IP${NC}"
+    echo -e "  ${YELLOW}The IP of a middle or exit relay is ${BOLD}publicly listed${NC}${YELLOW} by Tor, and censors${NC}"
+    echo -e "  ${YELLOW}block the whole list. A bridge on the same IP is then useless to the${NC}"
+    echo -e "  ${YELLOW}people it is meant for. Better: only bridges here, or a second server.${NC}"
+    echo ""
+    read -p "  Continue anyway? [y/N] " answer < /dev/tty || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] && return 0
+    log_info "Cancelled."
+    return 1
+}
+
+# Restart the tracker and rewrite the generated scripts after a change of containers
+refresh_services() {
+    setup_tracker_service
+    telegram_start_notify
+}
+
 manage_containers() {
-    load_settings
+    load_settings || return 1
     local redraw=true
 
     while true; do
@@ -8888,8 +8609,10 @@ manage_containers() {
             local _or=$(get_container_orport $i)
             local _pt=$(get_container_ptport $i)
             local _st="${RED}stopped${NC}"
-            docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${_cn}$" && _st="${GREEN}running${NC}"
-            echo -e "    ${GREEN}${i}.${NC} ${_cn} — type: ${BOLD}${_rt}${NC}, ORPort: ${_or}, PTPort: ${_pt} [${_st}]"
+            container_running "$_cn" && _st="${GREEN}running${NC}"
+            local _pt_text=""
+            [ "$_rt" = "bridge" ] && _pt_text=", obfs4: ${_pt}"
+            echo -e "    ${GREEN}${i}.${NC} ${_cn} — type: ${BOLD}${_rt}${NC}, ORPort: ${_or}${_pt_text} [${_st}]"
         done
 
         echo ""
@@ -8897,7 +8620,9 @@ manage_containers() {
         if [ "${CONTAINER_COUNT:-1}" -gt 1 ]; then
             echo -e "    ${GREEN}r.${NC} ➖ Remove last container"
         fi
-        echo -e "    ${GREEN}c.${NC} 🔄 Change container type"
+        if [ "${CONTAINER_COUNT:-1}" -gt 0 ]; then
+            echo -e "    ${GREEN}c.${NC} 🔄 Change container type"
+        fi
         echo -e "    ${GREEN}0.${NC} ← Back"
         echo ""
         read -p "  choice: " _mc < /dev/tty || { echo ""; break; }
@@ -8909,7 +8634,7 @@ manage_containers() {
                     log_warn "Maximum 5 containers supported"
                 else
                     # If coming from proxy-only mode and no relay settings yet, prompt for them
-                    if [ "$RELAY_TYPE" = "none" ] && { [ -z "$NICKNAME" ] || [ "$NICKNAME" = "" ]; }; then
+                    if [ "$_cur" -eq 0 ] && { [ -z "$NICKNAME" ] || [ -z "$CONTACT_INFO" ]; }; then
                         echo ""
                         echo -e "${CYAN}═══════════════════════════════════════════════════════════════${NC}"
                         echo -e "${CYAN}                   TOR RELAY SETUP                              ${NC}"
@@ -8936,7 +8661,7 @@ manage_containers() {
 
                         # Contact email
                         echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
-                        echo -e "  Enter contact email (shown to Tor Project, not public)"
+                        echo -e "  Enter contact email (${BOLD}published${NC} with your relay: use one you can share)"
                         echo -e "  Press Enter to skip"
                         echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"
                         read -p "  email: " _input_email < /dev/tty || true
@@ -8986,61 +8711,39 @@ manage_containers() {
                     echo -e "       Final hop — traffic exits to the internet through you."
                     echo -e "       IP appears as ${RED}traffic source${NC}. Typical bandwidth: ${CYAN}20-100+ Mbps${NC}"
                     echo ""
-                    read -p "  type [1-3]: " _type_choice < /dev/tty || continue
+                    read -p "  type [1-3]: " _type_choice < /dev/tty || { redraw=false; continue; }
                     local _new_type=""
 
-                    # Check if adding middle/exit alongside existing bridges
-                    local _has_bridge=false
-                    for _ci in $(seq 1 $_cur); do
-                        [ "$(get_container_relay_type $_ci)" = "bridge" ] && _has_bridge=true
-                    done
-
                     case "$_type_choice" in
-                        1) _new_type="bridge" ;;
+                        1)
+                            _new_type="bridge"
+                            confirm_mixed_types bridge || { redraw=false; continue; }
+                            ;;
                         2)
                             _new_type="middle"
-                            if [ "$_has_bridge" = "true" ]; then
-                                echo ""
-                                echo -e "  ${YELLOW}${BOLD}⚠  Note: You are currently running a bridge.${NC}"
-                                echo -e "  ${YELLOW}Adding a middle relay will make your IP ${BOLD}publicly visible${NC}"
-                                echo -e "  ${YELLOW}in the Tor consensus. This partly defeats the purpose of${NC}"
-                                echo -e "  ${YELLOW}running a bridge (keeping your IP unlisted).${NC}"
-                                echo ""
-                                echo -e "  ${YELLOW}If you're on a home connection, consider running multiple${NC}"
-                                echo -e "  ${YELLOW}bridges instead, or using a separate VPS for the middle relay.${NC}"
-                                echo ""
-                                read -p "  Continue anyway? [y/N] " _mconf < /dev/tty || continue
-                                if [[ ! "$_mconf" =~ ^[Yy]$ ]]; then
-                                    log_info "Cancelled."
-                                    continue
-                                fi
-                            fi
+                            confirm_mixed_types middle || { redraw=false; continue; }
                             ;;
                         3)
-                            if [ "$_has_bridge" = "true" ]; then
-                                echo ""
-                                echo -e "  ${YELLOW}${BOLD}⚠  You are running a bridge — adding an exit relay will${NC}"
-                                echo -e "  ${YELLOW}make your IP publicly visible AND the source of exit traffic.${NC}"
-                            fi
+                            confirm_mixed_types exit || { redraw=false; continue; }
                             echo ""
                             echo -e "  ${RED}${BOLD}╔═══════════════════════════════════════════════════════════╗${NC}"
-                            echo -e "  ${RED}${BOLD}║              ⚠  EXIT RELAY WARNING  ⚠                   ║${NC}"
+                            echo -e "  ${RED}${BOLD}║              ⚠  EXIT RELAY WARNING  ⚠                     ║${NC}"
                             echo -e "  ${RED}${BOLD}╠═══════════════════════════════════════════════════════════╣${NC}"
-                            echo -e "  ${RED}║ Your IP will appear as the source of ALL traffic         ║${NC}"
-                            echo -e "  ${RED}║ exiting through this relay. This means:                  ║${NC}"
-                            echo -e "  ${RED}║                                                          ║${NC}"
-                            echo -e "  ${RED}║ • You WILL receive abuse complaints (DMCA, hacking, etc) ║${NC}"
-                            echo -e "  ${RED}║ • Law enforcement may contact you about user traffic     ║${NC}"
-                            echo -e "  ${RED}║ • Some ISPs/hosts explicitly prohibit exit relays        ║${NC}"
-                            echo -e "  ${RED}║ • Your IP may be blacklisted by some services            ║${NC}"
-                            echo -e "  ${RED}║                                                          ║${NC}"
-                            echo -e "  ${RED}║ Only run an exit relay if:                               ║${NC}"
-                            echo -e "  ${RED}║ • Your ISP/hosting provider explicitly allows it         ║${NC}"
-                            echo -e "  ${RED}║ • You understand the legal implications                  ║${NC}"
-                            echo -e "  ${RED}║ • You use a dedicated IP (not your personal one)         ║${NC}"
+                            echo -e "  ${RED}║ Your IP will appear as the source of ALL traffic          ║${NC}"
+                            echo -e "  ${RED}║ exiting through this relay. This means:                   ║${NC}"
+                            echo -e "  ${RED}║                                                           ║${NC}"
+                            echo -e "  ${RED}║ • You WILL receive abuse complaints (DMCA, hacking, etc)  ║${NC}"
+                            echo -e "  ${RED}║ • Law enforcement may contact you about user traffic      ║${NC}"
+                            echo -e "  ${RED}║ • Some ISPs/hosts explicitly prohibit exit relays         ║${NC}"
+                            echo -e "  ${RED}║ • Your IP may be blacklisted by some services             ║${NC}"
+                            echo -e "  ${RED}║                                                           ║${NC}"
+                            echo -e "  ${RED}║ Only run an exit relay if:                                ║${NC}"
+                            echo -e "  ${RED}║ • Your ISP/hosting provider explicitly allows it          ║${NC}"
+                            echo -e "  ${RED}║ • You understand the legal implications                   ║${NC}"
+                            echo -e "  ${RED}║ • You use a dedicated IP (not your personal one)          ║${NC}"
                             echo -e "  ${RED}${BOLD}╚═══════════════════════════════════════════════════════════╝${NC}"
                             echo ""
-                            read -p "  Type 'I UNDERSTAND' to proceed (or anything else to cancel): " _confirm < /dev/tty || continue
+                            read -p "  Type 'I UNDERSTAND' to proceed (or anything else to cancel): " _confirm < /dev/tty || { redraw=false; continue; }
                             if [ "$_confirm" = "I UNDERSTAND" ]; then
                                 _new_type="exit"
                                 echo ""
@@ -9050,16 +8753,17 @@ manage_containers() {
                                 echo -e "    ${GREEN}3.${NC} Full    — all traffic ${RED}(most abuse complaints)${NC}"
                                 read -p "  policy [1-3, default=1]: " _pol < /dev/tty || true
                                 case "${_pol:-1}" in
-                                    2) EXIT_POLICY="default" ;;
-                                    3) EXIT_POLICY="full" ;;
-                                    *) EXIT_POLICY="reduced" ;;
+                                    2) printf -v "EXIT_POLICY_${_new}" '%s' "default" ;;
+                                    3) printf -v "EXIT_POLICY_${_new}" '%s' "full" ;;
+                                    *) printf -v "EXIT_POLICY_${_new}" '%s' "reduced" ;;
                                 esac
                             else
                                 log_info "Exit relay cancelled."
+                                redraw=false
                                 continue
                             fi
                             ;;
-                        *) log_warn "Invalid choice"; continue ;;
+                        *) log_warn "Invalid choice"; redraw=false; continue ;;
                     esac
 
                     CONTAINER_COUNT=$_new
@@ -9068,14 +8772,12 @@ manage_containers() {
                     if [ "$RELAY_TYPE" = "none" ] || [ -z "$RELAY_TYPE" ]; then
                         RELAY_TYPE="$_new_type"
                     fi
-                    save_settings
-                    generate_torrc $_new
+                    save_settings || { load_settings; redraw=false; continue; }
 
                     local _new_or=$(get_container_orport $_new)
                     local _new_pt=$(get_container_ptport $_new)
                     echo ""
                     log_success "Container ${_new} added (type: ${_new_type})"
-                    echo -e "  ORPort: ${_new_or}, PTPort: ${_new_pt}"
                     echo ""
                     echo -e "  ${YELLOW}⚠ Ports to forward (if running from home):${NC}"
                     echo -e "    ${GREEN}${_new_or} TCP${NC} (ORPort)"
@@ -9083,13 +8785,8 @@ manage_containers() {
                     echo ""
                     read -p "  Start container now? [Y/n] " _start < /dev/tty || true
                     if [[ ! "$_start" =~ ^[Nn]$ ]]; then
-                        local _img=$(get_docker_image $_new)
-                        log_info "Pulling image (${_img})..."
-                        docker pull "$_img" || { log_error "Failed to pull image"; continue; }
-                        run_relay_container $_new
-                        # Restart tracker to pick up new container
-                        stop_tracker_service
-                        setup_tracker_service
+                        run_relay_container $_new && apply_relay_family
+                        refresh_services
                     fi
                 fi
                 read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
@@ -9103,34 +8800,47 @@ manage_containers() {
                     local _ltype=$(get_container_relay_type $_last)
                     echo ""
                     echo -e "  Remove container ${_last} (${_lname}, type: ${_ltype})?"
+                    echo -e "  ${DIM}Its keys are saved to ${BACKUP_DIR} first.${NC}"
                     read -p "  Confirm [y/N]: " _rc < /dev/tty || true
                     if [[ "$_rc" =~ ^[Yy]$ ]]; then
                         # Stop and remove the container
-                        docker stop --timeout 30 "$_lname" 2>/dev/null || true
-                        docker rm "$_lname" 2>/dev/null || true
+                        stop_container "$_lname" 35
+                        local _vol=$(get_volume_name $_last) _saved=""
+                        if [ -z "$(get_volume_kind "$_vol")" ] || _saved=$(backup_relay_volume $_last); then
+                            [ -z "$_saved" ] || log_info "Keys saved: $_saved"
+                            docker rm -f "$_lname" &>/dev/null || true
+                            docker volume rm "$_vol" &>/dev/null || true
+                        else
+                            log_warn "Could not back up its keys, so volume $_vol was kept."
+                            docker rm -f "$_lname" &>/dev/null || true
+                        fi
+                        clear_relay_cache $_last
                         # Clear per-container vars
-                        eval "unset RELAY_TYPE_${_last}"
-                        eval "unset BANDWIDTH_${_last}"
-                        eval "unset ORPORT_${_last}"
-                        eval "unset PT_PORT_${_last}"
+                        local _pv
+                        for _pv in RELAY_TYPE BANDWIDTH ORPORT PT_PORT CPUS MEMORY EXIT_POLICY; do unset "${_pv}_${_last}"; done
                         CONTAINER_COUNT=$((_last - 1))
                         save_settings
-                        # Restart tracker
-                        stop_tracker_service
-                        setup_tracker_service
+                        apply_relay_family
+                        refresh_services
                         log_success "Container ${_last} removed"
                     fi
                 fi
                 read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
                 ;;
             c|C)
-                echo ""
-                read -p "  Which container to change? [1-${CONTAINER_COUNT:-1}]: " _ci < /dev/tty || continue
-                if ! [[ "$_ci" =~ ^[1-5]$ ]] || [ "$_ci" -gt "${CONTAINER_COUNT:-1}" ]; then
-                    log_warn "Invalid container number"
+                if [ "${CONTAINER_COUNT:-1}" -eq 0 ]; then
+                    log_warn "There is no relay container. Add one first."
+                    redraw=false
                     continue
                 fi
-                local _old_rt=$(get_container_relay_type $_ci)
+                echo ""
+                read -p "  Which container to change? [1-${CONTAINER_COUNT:-1}]: " _ci < /dev/tty || { redraw=false; continue; }
+                if ! [[ "$_ci" =~ ^[1-5]$ ]] || [ "$_ci" -gt "${CONTAINER_COUNT:-1}" ]; then
+                    log_warn "Invalid container number"
+                    redraw=false
+                    continue
+                fi
+                local _old_rt=$(get_container_relay_type $_ci) _old_policy=""
                 echo ""
                 echo -e "  Container ${_ci} is currently: ${BOLD}${_old_rt}${NC}"
                 echo ""
@@ -9138,46 +8848,33 @@ manage_containers() {
                 echo -e "    ${GREEN}2.${NC} 🔁 Middle  — IP public, ${CYAN}10-50+ Mbps${NC}"
                 echo -e "    ${GREEN}3.${NC} 🚪 Exit    — IP is traffic source, ${CYAN}20-100+ Mbps${NC}"
                 echo ""
-                read -p "  new type [1-3]: " _nt < /dev/tty || continue
+                read -p "  new type [1-3]: " _nt < /dev/tty || { redraw=false; continue; }
                 local _change_type=""
 
-                # Check if other containers are bridges
-                local _other_bridge=false
-                for _oi in $(seq 1 ${CONTAINER_COUNT:-1}); do
-                    [ "$_oi" = "$_ci" ] && continue
-                    [ "$(get_container_relay_type $_oi)" = "bridge" ] && _other_bridge=true
-                done
-
                 case "$_nt" in
-                    1) _change_type="bridge" ;;
+                    1)
+                        _change_type="bridge"
+                        confirm_mixed_types bridge $_ci || { redraw=false; continue; }
+                        ;;
                     2)
                         _change_type="middle"
-                        if [ "$_old_rt" = "bridge" ] || [ "$_other_bridge" = "true" ]; then
+                        confirm_mixed_types middle $_ci || { redraw=false; continue; }
+                        if [ "$_old_rt" = "bridge" ]; then
                             echo ""
-                            echo -e "  ${YELLOW}${BOLD}⚠  Warning: This will make your IP publicly visible${NC}"
-                            echo -e "  ${YELLOW}in the Tor consensus. If you also run a bridge on this${NC}"
-                            echo -e "  ${YELLOW}IP, the bridge's unlisted status is compromised.${NC}"
-                            echo ""
-                            read -p "  Continue? [y/N] " _mwarn < /dev/tty || continue
-                            if [[ ! "$_mwarn" =~ ^[Yy]$ ]]; then
-                                log_info "Cancelled."
-                                continue
-                            fi
+                            echo -e "  ${YELLOW}Your IP becomes publicly listed as a Tor relay. That cannot be undone.${NC}"
+                            read -p "  Continue? [y/N] " _mwarn < /dev/tty || { redraw=false; continue; }
+                            [[ "$_mwarn" =~ ^[Yy]$ ]] || { log_info "Cancelled."; redraw=false; continue; }
                         fi
                         ;;
                     3)
-                        if [ "$_old_rt" = "bridge" ] || [ "$_other_bridge" = "true" ]; then
-                            echo ""
-                            echo -e "  ${YELLOW}${BOLD}⚠  You have a bridge on this IP — an exit relay will${NC}"
-                            echo -e "  ${YELLOW}expose your IP publicly AND attract abuse complaints.${NC}"
-                        fi
+                        confirm_mixed_types exit $_ci || { redraw=false; continue; }
                         echo ""
                         echo -e "  ${RED}${BOLD}⚠  EXIT RELAY WARNING${NC}"
                         echo -e "  ${RED}Your IP will be the apparent source of all exiting traffic.${NC}"
                         echo -e "  ${RED}You WILL receive abuse complaints. Your IP may be blacklisted.${NC}"
                         echo -e "  ${RED}Only proceed if your ISP/host allows it and you understand the risks.${NC}"
                         echo ""
-                        read -p "  Type 'I UNDERSTAND' to proceed: " _ec < /dev/tty || continue
+                        read -p "  Type 'I UNDERSTAND' to proceed: " _ec < /dev/tty || { redraw=false; continue; }
                         if [ "$_ec" = "I UNDERSTAND" ]; then
                             _change_type="exit"
                             echo ""
@@ -9186,41 +8883,44 @@ manage_containers() {
                             echo -e "    ${GREEN}2.${NC} Default — Tor standard"
                             echo -e "    ${GREEN}3.${NC} Full    — all traffic ${RED}(most complaints)${NC}"
                             read -p "  policy [1-3, default=1]: " _ep < /dev/tty || true
+                            _old_policy=$(get_container_exit_policy $_ci)
                             case "${_ep:-1}" in
-                                2) EXIT_POLICY="default" ;;
-                                3) EXIT_POLICY="full" ;;
-                                *) EXIT_POLICY="reduced" ;;
+                                2) printf -v "EXIT_POLICY_${_ci}" '%s' "default" ;;
+                                3) printf -v "EXIT_POLICY_${_ci}" '%s' "full" ;;
+                                *) printf -v "EXIT_POLICY_${_ci}" '%s' "reduced" ;;
                             esac
                         else
                             log_info "Cancelled."
+                            redraw=false
                             continue
                         fi
                         ;;
-                    *) log_warn "Invalid choice"; continue ;;
+                    *) log_warn "Invalid choice"; redraw=false; continue ;;
                 esac
 
-                if [ "$_change_type" = "$_old_rt" ]; then
+                if [ "$_change_type" = "$_old_rt" ] && { [ "$_change_type" != "exit" ] || [ "$_old_policy" = "$(get_container_exit_policy $_ci)" ]; }; then
                     log_info "Type unchanged"
                 else
-                    eval "RELAY_TYPE_${_ci}='${_change_type}'"
+                    # Containers without a type of their own follow RELAY_TYPE: pin them first
+                    local _pi
+                    for _pi in $(seq 1 ${CONTAINER_COUNT:-1}); do
+                        printf -v "RELAY_TYPE_${_pi}" '%s' "$(get_container_relay_type $_pi)"
+                    done
+                    printf -v "RELAY_TYPE_${_ci}" '%s' "$_change_type"
                     # Also update global RELAY_TYPE if container 1
                     [ "$_ci" = "1" ] && RELAY_TYPE="$_change_type"
-                    save_settings
-                    generate_torrc $_ci
+                    save_settings || { load_settings; redraw=false; continue; }
                     log_success "Container ${_ci} changed to: ${_change_type}"
+                    if [ "$_old_rt" = "bridge" ] || [ "$_change_type" = "bridge" ]; then
+                        echo -e "  ${DIM}It gets a new identity. The old keys are saved to ${BACKUP_DIR}.${NC}"
+                    fi
                     echo ""
                     local _cn=$(get_container_name $_ci)
-                    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${_cn}$"; then
+                    if container_running "$_cn"; then
                         read -p "  Restart container to apply? [Y/n] " _rs < /dev/tty || true
                         if [[ ! "$_rs" =~ ^[Nn]$ ]]; then
-                            docker stop --timeout 30 "$_cn" 2>/dev/null || true
-                            docker rm "$_cn" 2>/dev/null || true
-                            local _img=$(get_docker_image $_ci)
-                            log_info "Pulling image (${_img})..."
-                            docker pull "$_img" || { log_error "Failed to pull image"; continue; }
-                            run_relay_container $_ci
-                            stop_tracker_service
-                            setup_tracker_service
+                            run_relay_container $_ci && apply_relay_family
+                            refresh_services
                         fi
                     fi
                 fi
@@ -9259,7 +8959,11 @@ show_settings_menu() {
         echo -e "    ${GREEN}4.${NC} 🔄 Restart Tracker Service"
         echo -e "    ${GREEN}5.${NC} ℹ  Version Info"
         echo -e "    ${GREEN}6.${NC} 🐳 Manage Containers"
-        echo -e "    ${GREEN}7.${NC} 🗑  Uninstall"
+        echo -e "    ${GREEN}7.${NC} 🩺 Doctor (check the whole system)"
+        echo -e "    ${GREEN}8.${NC} 📊 Traffic Graphs (24h)"
+        echo -e "    ${GREEN}9.${NC} ⬆  Update Torware"
+        echo -e "    ${GREEN}r.${NC} 🌍 Test from outside (can people reach this server?)"
+        echo -e "    ${GREEN}u.${NC} 🗑  Uninstall"
         echo -e "    ${GREEN}0.${NC} ← Back"
         echo ""
 
@@ -9279,7 +8983,6 @@ show_settings_menu() {
                 read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
                 ;;
             4)
-                stop_tracker_service
                 setup_tracker_service
                 read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
                 ;;
@@ -9291,8 +8994,24 @@ show_settings_menu() {
                 manage_containers
                 ;;
             7)
-                uninstall
-                exit 0
+                run_doctor
+                read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
+                ;;
+            8)
+                show_bandwidth_graphs
+                read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
+                ;;
+            9)
+                update_torware
+                read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
+                ;;
+            r|R)
+                check_reachable
+                read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
+                ;;
+            u|U)
+                uninstall && exit 0
+                read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
                 ;;
             0|q|Q)
                 return
@@ -9312,42 +9031,104 @@ show_settings_menu() {
 # Management Script Generation
 #═══════════════════════════════════════════════════════════════════════
 
+# Is this file a complete Torware script? (Not an error page or half a download.)
+is_torware_script() {
+    [ -s "$1" ] && grep -q '^VERSION="' "$1" && grep -q '^main "\$@"' <(tail -n 3 "$1") && bash -n "$1" 2>/dev/null
+}
+
 create_management_script() {
     log_info "Creating management script..."
 
     local script_url="https://raw.githubusercontent.com/SamNet-dev/torware/main/torware.sh"
-    local source_file="$0"
-    local dest_file="$INSTALL_DIR/torware"
+    local source_file="$0" dest_file="$INSTALL_DIR/torware" tmp new_version
+    mkdir -p "$INSTALL_DIR"
+    tmp=$(mktemp "$INSTALL_DIR/torware.XXXXXX") || { log_error "Cannot write to $INSTALL_DIR"; return 1; }
 
-    # Resolve symlinks to check if source and dest are the same file
-    local resolved_source resolved_dest
-    resolved_source=$(readlink -f "$source_file" 2>/dev/null || echo "$source_file")
-    resolved_dest=$(readlink -f "$dest_file" 2>/dev/null || echo "$dest_file")
-
-    # If source and dest are the same file, or running from pipe/stdin, download from GitHub
-    if [ "$resolved_source" = "$resolved_dest" ] || [ ! -f "$source_file" ] || [ ! -r "$source_file" ]; then
-        log_info "Downloading latest version from GitHub..."
-        if ! curl -sL "$script_url" -o "$dest_file" 2>/dev/null; then
-            log_error "Could not download management script."
-            return 1
-        fi
+    # Installed from a downloaded file: use that. Otherwise (the installed command
+    # itself, or "curl | bash") get the latest from GitHub.
+    if [ -f "$source_file" ] && [ "$(readlink -f "$source_file" 2>/dev/null)" != "$(readlink -f "$dest_file" 2>/dev/null)" ] && is_torware_script "$source_file"; then
+        cp "$source_file" "$tmp"
     else
-        # Copy from local file (fresh install from downloaded script)
-        if ! cp "$source_file" "$dest_file"; then
-            log_error "Failed to copy management script"
+        log_info "Downloading latest version from GitHub..."
+        if ! curl -fsSL --connect-timeout 15 --max-time 120 "$script_url" -o "$tmp"; then
+            rm -f "$tmp"
+            log_error "Could not download Torware. The installed version was not changed."
             return 1
         fi
     fi
+    if ! is_torware_script "$tmp"; then
+        rm -f "$tmp"
+        log_error "The new script is incomplete. The installed version was not changed."
+        return 1
+    fi
+    new_version=$(sed -n 's/^VERSION="\([0-9.]*\)".*/\1/p' "$tmp" | head -1)
+    if [ -f "$dest_file" ] && [ "$new_version" != "$VERSION" ] && [ "$(printf '%s\n%s\n' "$new_version" "$VERSION" | sort -V | tail -1)" = "$VERSION" ]; then
+        rm -f "$tmp"
+        log_info "The installed version (v${VERSION}) is newer than the published one (v${new_version}). Keeping it."
+        return 0
+    fi
 
-    chmod +x "$INSTALL_DIR/torware"
-    ln -sf "$INSTALL_DIR/torware" /usr/local/bin/torware
+    # The command must find a custom install directory again
+    if [ "$INSTALL_DIR" != "/opt/torware" ]; then
+        local dir_line
+        printf -v dir_line 'INSTALL_DIR="${INSTALL_DIR:-%s}"' "$INSTALL_DIR"
+        NEW_LINE="$dir_line" awk '/^INSTALL_DIR="\$\{INSTALL_DIR:-/ {print ENVIRON["NEW_LINE"]; next} {print}' "$tmp" > "$tmp.new" && mv "$tmp.new" "$tmp"
+    fi
+
+    chmod 755 "$tmp"
+    if ! mv "$tmp" "$dest_file"; then
+        rm -f "$tmp"
+        log_error "Failed to install the management script"
+        return 1
+    fi
+    mkdir -p /usr/local/bin
+    ln -sf "$dest_file" /usr/local/bin/torware
 
     # Verify symlink
     if [ ! -x /usr/local/bin/torware ]; then
-        log_warn "Symlink creation may have failed — try running 'torware' from $INSTALL_DIR/torware directly"
+        log_warn "Symlink creation may have failed — try running 'torware' from $dest_file directly"
     fi
 
-    log_success "Management CLI installed: /usr/local/bin/torware"
+    log_success "Management CLI installed: /usr/local/bin/torware (v${new_version})"
+}
+
+# New script first, then let that one update everything else
+update_torware() {
+    [ -f "$INSTALL_DIR/settings.conf" ] || { log_error "Torware is not installed."; return 1; }
+    create_management_script || return 1
+    if grep -q '_post_update)' "$INSTALL_DIR/torware"; then
+        "$INSTALL_DIR/torware" _post_update
+    else
+        apply_update
+    fi
+}
+
+# Bring the containers, services and settings file up to the version of this script
+apply_update() {
+    load_settings || return 1
+    local i images="" rc=0
+    # Write the file again in the current format
+    save_settings || return 1
+    for i in $(seq 1 ${CONTAINER_COUNT:-1}); do images+="$(get_docker_image $i)"$'\n'; done
+    [ "$SNOWFLAKE_ENABLED" = "true" ] && images+="$SNOWFLAKE_IMAGE"$'\n'
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+        images+="$WEBTUNNEL_IMAGE"$'\n'
+        [ "$WEBTUNNEL_WEB" = "own" ] || images+="$WEBTUNNEL_WEB_IMAGE"$'\n'
+    fi
+    [ "$MTPROXY_ENABLED" = "true" ] && images+="$MTPROXY_IMAGE"$'\n'
+    while read -r i; do
+        [ -z "$i" ] || refresh_image "$i" || rc=1
+    done < <(printf '%s' "$images" | sort -u)
+    # Recreates only the containers whose image or settings changed
+    start_all || rc=1
+    setup_autostart
+    refresh_services || rc=1
+    if [ "$rc" -eq 0 ]; then
+        log_success "Torware v${VERSION} is up to date."
+    else
+        log_warn "The update finished with errors. See the messages above."
+    fi
+    return $rc
 }
 
 #═══════════════════════════════════════════════════════════════════════
@@ -9358,45 +9139,61 @@ print_summary() {
     echo ""
     echo -e "${GREEN}╔═══════════════════════════════════════════════════════════════════╗${NC}"
     echo -e "${GREEN}║                                                                   ║${NC}"
-    echo -e "${GREEN}║         🧅 TORWARE INSTALLED SUCCESSFULLY!              ║${NC}"
+    echo -e "${GREEN}║              🧅 TORWARE INSTALLED SUCCESSFULLY!                   ║${NC}"
     echo -e "${GREEN}║                                                                   ║${NC}"
     echo -e "${GREEN}╠═══════════════════════════════════════════════════════════════════╣${NC}"
     echo -e "${GREEN}║                                                                   ║${NC}"
-    echo -e "${GREEN}║  Your Tor relay is now running!                                    ║${NC}"
+    if [ "${CONTAINER_COUNT:-1}" -gt 0 ]; then
+    echo -e "${GREEN}║  Your Tor relay is now running!                                   ║${NC}"
+    elif [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+    echo -e "${GREEN}║  Your WebTunnel bridge is now running!                            ║${NC}"
+    else
+    echo -e "${GREEN}║  Your proxy is now running!                                       ║${NC}"
+    fi
     echo -e "${GREEN}║                                                                   ║${NC}"
     echo -e "${GREEN}║  Commands:                                                        ║${NC}"
-    echo -e "${GREEN}║    torware menu        - Interactive management menu             ║${NC}"
-    echo -e "${GREEN}║    torware status       - View relay status                      ║${NC}"
-    echo -e "${GREEN}║    torware health       - Run health diagnostics                 ║${NC}"
-    echo -e "${GREEN}║    torware fingerprint  - Show relay fingerprint                 ║${NC}"
+    echo -e "${GREEN}║    torware menu        - Interactive management menu              ║${NC}"
+    echo -e "${GREEN}║    torware status       - Show what is running                    ║${NC}"
+    echo -e "${GREEN}║    torware health       - Run health diagnostics                  ║${NC}"
+    if [ -n "$(relay_ids)" ] || [ "$MTPROXY_ENABLED" = "true" ]; then
+    echo -e "${GREEN}║    torware reachable    - Test: can people reach this server?     ║${NC}"
+    fi
+    if [ -n "$(relay_ids)" ]; then
+    echo -e "${GREEN}║    torware fingerprint  - Show relay fingerprint                  ║${NC}"
+    fi
     local _s_any_bridge=false
-    for _si in $(seq 1 ${CONTAINER_COUNT:-1}); do
+    for _si in $(relay_ids); do
         [ "$(get_container_relay_type $_si)" = "bridge" ] && _s_any_bridge=true
     done
     if [ "$_s_any_bridge" = "true" ]; then
-    echo -e "${GREEN}║    torware bridge-line  - Show bridge line for sharing           ║${NC}"
+    echo -e "${GREEN}║    torware bridge-line  - Show bridge line for sharing            ║${NC}"
     fi
     if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
-    echo -e "${GREEN}║    torware snowflake    - Snowflake proxy status                 ║${NC}"
+    echo -e "${GREEN}║    torware snowflake    - Snowflake proxy status                  ║${NC}"
     fi
     if [ "$UNBOUNDED_ENABLED" = "true" ]; then
-    echo -e "${GREEN}║    torware unbounded    - Unbounded (Lantern) proxy status       ║${NC}"
+    echo -e "${GREEN}║    torware unbounded    - Unbounded (Lantern) proxy status        ║${NC}"
+    fi
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+    echo -e "${GREEN}║    torware webtunnel    - WebTunnel bridge status and settings    ║${NC}"
     fi
     if [ "$MTPROXY_ENABLED" = "true" ]; then
-    echo -e "${GREEN}║    torware mtproxy      - MTProxy (Telegram) proxy status        ║${NC}"
+    echo -e "${GREEN}║    torware mtproxy      - MTProxy (Telegram) proxy status         ║${NC}"
     fi
-    echo -e "${GREEN}║    torware logs         - Stream container logs                  ║${NC}"
-    echo -e "${GREEN}║    torware --help       - Full command reference                 ║${NC}"
+    echo -e "${GREEN}║    torware logs         - Stream container logs                   ║${NC}"
+    echo -e "${GREEN}║    torware --help       - Full command reference                  ║${NC}"
     echo -e "${GREEN}║                                                                   ║${NC}"
-    echo -e "${GREEN}║  Note: It may take a few minutes for your relay to bootstrap       ║${NC}"
-    echo -e "${GREEN}║  and appear in the Tor consensus.                                  ║${NC}"
+    if [ "${CONTAINER_COUNT:-1}" -gt 0 ]; then
+    echo -e "${GREEN}║  A new relay needs time: hours until Tor lists it, and days or    ║${NC}"
+    echo -e "${GREEN}║  weeks until it gets much traffic.                                ║${NC}"
     echo -e "${GREEN}║                                                                   ║${NC}"
+    fi
     echo -e "${GREEN}╚═══════════════════════════════════════════════════════════════════╝${NC}"
     echo ""
 
     # Show firewall reminder
     local count=${CONTAINER_COUNT:-1}
-    echo -e "${YELLOW}  ⚠ If you have a firewall enabled, make sure these ports are open:${NC}"
+    [ -z "$(relay_ids)" ] && [ "$MTPROXY_ENABLED" != "true" ] || echo -e "${YELLOW}  ⚠ If you have a firewall enabled, make sure these ports are open:${NC}"
     for i in $(seq 1 $count); do
         local orport=$(get_container_orport $i)
         local _rt=$(get_container_relay_type $i)
@@ -9408,13 +9205,17 @@ print_summary() {
         fi
     done
     if [ "$SNOWFLAKE_ENABLED" = "true" ]; then
-        echo -e "    Snowflake: Uses ${GREEN}--network host${NC} — no port forwarding needed (WebRTC auto-traversal)"
+        echo -e "    Snowflake: No port forwarding needed (WebRTC auto-traversal)"
     fi
     if [ "$UNBOUNDED_ENABLED" = "true" ]; then
-        echo -e "    Unbounded: Uses ${GREEN}--network host${NC} — no port forwarding needed (WebRTC auto-traversal)"
+        echo -e "    Unbounded: No port forwarding needed (WebRTC auto-traversal)"
     fi
     if [ "$MTPROXY_ENABLED" = "true" ]; then
         echo -e "    MTProxy: Port ${GREEN}${MTPROXY_PORT}/tcp${NC}"
+    fi
+    if [ "$WEBTUNNEL_ENABLED" = "true" ]; then
+        echo -e "    WebTunnel: Ports ${GREEN}80/tcp${NC} and ${GREEN}443/tcp${NC}, and ${WEBTUNNEL_DOMAIN} must point to this server"
+        [ "$WEBTUNNEL_WEB" != "own" ] || show_webtunnel_nginx
     fi
     echo ""
 }
@@ -9455,7 +9256,7 @@ show_mtproxy_menu() {
                     echo -e "    7. Security settings (connection limit, geo-block)"
                     echo -e "    ${RED}8. Remove MTProxy (stop, remove container & image)${NC}"
                     if [ "$TELEGRAM_ENABLED" = "true" ]; then
-                        echo -e "    9. 📱 Send link via Telegram"
+                        echo -e "    9. 📱 Send details & QR code via Telegram"
                     fi
                     echo -e "    0. Back"
                     read -p "  choice: " mtp_choice < /dev/tty || true
@@ -9466,40 +9267,31 @@ show_mtproxy_menu() {
                             echo ""
                             echo -e "  ${BOLD}tg:// link (for sharing):${NC}"
                             echo -e "  ${CYAN}$(get_mtproxy_link)${NC}"
-                            read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
-                            echo ""
                             ;;
                         2) restart_mtproxy_container ;;
                         3)
                             stop_mtproxy_container
                             log_warn "MTProxy stopped but still enabled. It will restart on next 'torware start'. Use option 4 to disable permanently."
-                            read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
-                            echo ""
                             ;;
                         4)
-                            MTPROXY_ENABLED="false"
                             stop_mtproxy_container
-                            save_settings
-                            log_success "MTProxy disabled"
+                            docker rm -f "$MTPROXY_CONTAINER" &>/dev/null || true
+                            MTPROXY_ENABLED="false"
+                            save_settings && log_success "MTProxy disabled"
                             ;;
                         5)
                             echo ""
                             echo -e "  ${BOLD}MTProxy Settings${NC}"
                             echo ""
-                            local _mtp_old_port="$MTPROXY_PORT"
+                            local _mtp_old_port="$MTPROXY_PORT" _mtp_old_domain="$MTPROXY_DOMAIN"
                             echo -e "  ${DIM}Note: MTProxy uses host networking. Choose an available port.${NC}"
                             echo -e "  ${DIM}Common choices: 443, 8443, 8080, 9443${NC}"
                             read -p "    Port [${MTPROXY_PORT}]: " _mtp_port < /dev/tty || true
-                            if [ -n "$_mtp_port" ]; then
-                                if [[ "$_mtp_port" =~ ^[0-9]+$ ]]; then
-                                    # Check if port is available
-                                    if ss -tln 2>/dev/null | grep -q ":${_mtp_port} " || netstat -tln 2>/dev/null | grep -q ":${_mtp_port} "; then
-                                        log_warn "Port ${_mtp_port} is already in use. Please choose another port."
-                                    else
-                                        MTPROXY_PORT="$_mtp_port"
-                                    fi
+                            if [ -n "$_mtp_port" ] && [ "$_mtp_port" != "$MTPROXY_PORT" ]; then
+                                if port_in_use "$_mtp_port"; then
+                                    log_warn "Port ${_mtp_port} is already in use. Keeping ${MTPROXY_PORT}."
                                 else
-                                    log_warn "Invalid port"
+                                    set_mtproxy_port "$_mtp_port" || log_warn "Keeping port ${MTPROXY_PORT}"
                                 fi
                             fi
                             echo ""
@@ -9510,27 +9302,26 @@ show_mtproxy_menu() {
                             echo -e "  ${DIM}  4. Custom domain${NC}"
                             read -p "    Domain choice [3]: " _mtp_dom < /dev/tty || true
                             case "${_mtp_dom:-3}" in
-                                1) MTPROXY_DOMAIN="cloudflare.com"; MTPROXY_SECRET="" ;;
-                                2) MTPROXY_DOMAIN="google.com"; MTPROXY_SECRET="" ;;
+                                1) MTPROXY_DOMAIN="cloudflare.com" ;;
+                                2) MTPROXY_DOMAIN="google.com" ;;
                                 4)
                                     read -p "    Enter domain: " _mtp_cdom < /dev/tty || true
-                                    if [ -n "$_mtp_cdom" ]; then
-                                        MTPROXY_DOMAIN="$_mtp_cdom"
-                                        MTPROXY_SECRET=""
-                                    fi
+                                    set_mtproxy_domain "$_mtp_cdom" || log_warn "Keeping ${MTPROXY_DOMAIN}"
                                     ;;
                             esac
+                            if [ "$MTPROXY_DOMAIN" != "$_mtp_old_domain" ]; then
+                                # The domain is part of the secret. The restart makes a new one.
+                                log_warn "New domain, new secret: old proxy links stop working after the restart."
+                            fi
                             echo ""
                             read -p "    CPU cores [${MTPROXY_CPUS:-0.5}]: " _mtp_cpu < /dev/tty || true
                             read -p "    RAM limit [${MTPROXY_MEMORY:-128m}]: " _mtp_mem < /dev/tty || true
                             if [ -n "$_mtp_cpu" ]; then
-                                [[ "$_mtp_cpu" =~ ^[0-9]+\.?[0-9]*$ ]] && MTPROXY_CPUS="$_mtp_cpu" || log_warn "Invalid CPU"
+                                valid_cpus "$_mtp_cpu" && MTPROXY_CPUS="$_mtp_cpu" || log_warn "Invalid CPU"
                             fi
                             if [ -n "$_mtp_mem" ]; then
-                                [[ "$_mtp_mem" =~ ^[0-9]+[mMgG]$ ]] && MTPROXY_MEMORY="$(echo "$_mtp_mem" | tr '[:upper:]' '[:lower:]')" || log_warn "Invalid RAM"
+                                valid_memory "$_mtp_mem" && MTPROXY_MEMORY="$(echo "$_mtp_mem" | tr '[:upper:]' '[:lower:]')" || log_warn "Invalid RAM"
                             fi
-                            save_settings
-                            log_success "MTProxy settings updated"
                             # Warn if port changed - URL will be different
                             if [ "$MTPROXY_PORT" != "$_mtp_old_port" ]; then
                                 echo ""
@@ -9539,18 +9330,14 @@ show_mtproxy_menu() {
                                 echo -e "  ${DIM}Users will need the new link to connect.${NC}"
                             fi
                             echo ""
-                            read -p "  Restart MTProxy to apply? [Y/n] " _mtp_rs < /dev/tty || true
-                            if [[ ! "$_mtp_rs" =~ ^[Nn]$ ]]; then
-                                restart_mtproxy_container
-                                # If port changed and Telegram enabled, offer to send new link
-                                if [ "$MTPROXY_PORT" != "$_mtp_old_port" ] && [ "$TELEGRAM_ENABLED" = "true" ]; then
-                                    echo ""
-                                    read -p "  Send new proxy link to Telegram? [Y/n] " _mtp_tg < /dev/tty || true
-                                    if [[ ! "$_mtp_tg" =~ ^[Nn]$ ]]; then
-                                        telegram_notify_mtproxy_started
-                                        log_success "New proxy link sent to Telegram"
-                                    fi
-                                fi
+                            # Saved together with the restart: otherwise the links would not match the running proxy
+                            read -p "  Save and restart MTProxy? [Y/n] " _mtp_rs < /dev/tty || _mtp_rs="n"
+                            if [[ "$_mtp_rs" =~ ^[Nn]$ ]]; then
+                                load_settings
+                                log_info "Nothing was changed."
+                            elif save_settings && restart_mtproxy_container; then
+                                log_success "MTProxy settings updated"
+                                [ "$TELEGRAM_ENABLED" = "true" ] && log_info "The bot sends you the current link."
                             fi
                             ;;
                         6)
@@ -9558,17 +9345,12 @@ show_mtproxy_menu() {
                             read -p "  Regenerate secret? Old links will stop working. [y/N] " _mtp_regen < /dev/tty || true
                             if [[ "$_mtp_regen" =~ ^[Yy]$ ]]; then
                                 MTPROXY_SECRET=""
-                                save_settings
-                                restart_mtproxy_container
-                                log_success "New secret generated"
-                                # Offer to send new link via Telegram
-                                if [ "$TELEGRAM_ENABLED" = "true" ]; then
-                                    echo ""
-                                    read -p "  Send new proxy link to Telegram? [Y/n] " _mtp_tg < /dev/tty || true
-                                    if [[ ! "$_mtp_tg" =~ ^[Nn]$ ]]; then
-                                        telegram_notify_mtproxy_started
-                                        log_success "New proxy link sent to Telegram"
-                                    fi
+                                if restart_mtproxy_container; then
+                                    log_success "New secret generated. Show the new link with option 1."
+                                    [ "$TELEGRAM_ENABLED" = "true" ] && log_info "The bot sends you the new link."
+                                else
+                                    # Do not lose the working secret because of a failed start
+                                    load_settings
                                 fi
                             fi
                             ;;
@@ -9579,7 +9361,7 @@ show_mtproxy_menu() {
                             echo -e "  ${DIM}Max concurrent connections (default: 8192):${NC}"
                             read -p "    Max connections [${MTPROXY_CONCURRENCY:-8192}]: " _mtp_conc < /dev/tty || true
                             if [ -n "$_mtp_conc" ]; then
-                                [[ "$_mtp_conc" =~ ^[0-9]+$ ]] && MTPROXY_CONCURRENCY="$_mtp_conc" || log_warn "Invalid number"
+                                [[ "$_mtp_conc" =~ ^[1-9][0-9]{0,6}$ ]] && MTPROXY_CONCURRENCY="$_mtp_conc" || log_warn "Invalid number, keeping ${MTPROXY_CONCURRENCY}"
                             fi
                             echo ""
                             echo -e "  ${BOLD}Geo-blocking (block connections from specific countries)${NC}"
@@ -9617,9 +9399,11 @@ show_mtproxy_menu() {
                                     local _geo_codes=""
                                     local _geo_map=("" "US" "DE" "NL" "FR" "GB" "SG" "JP" "CA" "AU" "KR" "CN" "RU")
                                     for _num in $(echo "$_mtp_block_sel" | tr ',' ' '); do
-                                        if [[ "$_num" =~ ^[0-9]+$ ]] && [ "$_num" -ge 1 ] && [ "$_num" -le 12 ]; then
-                                            [ -n "$_geo_codes" ] && _geo_codes+=","
-                                            _geo_codes+="${_geo_map[$_num]}"
+                                        if [[ "$_num" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$_num))" -ge 1 ] && [ "$((10#$_num))" -le 12 ]; then
+                                            _num="${_geo_map[$((10#$_num))]}"
+                                            [[ ",$_geo_codes," == *",$_num,"* ]] || _geo_codes+="${_geo_codes:+,}${_num}"
+                                        else
+                                            log_warn "Ignored: ${_num}"
                                         fi
                                     done
                                     if [ -n "$_geo_codes" ]; then
@@ -9628,22 +9412,23 @@ show_mtproxy_menu() {
                                     fi
                                 fi
                             fi
-                            save_settings
-                            log_success "Security settings updated"
                             echo ""
-                            read -p "  Restart MTProxy to apply? [Y/n] " _mtp_sec_rs < /dev/tty || true
-                            if [[ ! "$_mtp_sec_rs" =~ ^[Nn]$ ]]; then
-                                restart_mtproxy_container
+                            read -p "  Save and restart MTProxy? [Y/n] " _mtp_sec_rs < /dev/tty || _mtp_sec_rs="n"
+                            if [[ "$_mtp_sec_rs" =~ ^[Nn]$ ]]; then
+                                load_settings
+                                log_info "Nothing was changed."
+                            elif save_settings && restart_mtproxy_container; then
+                                log_success "Security settings updated"
                             fi
                             ;;
                         8)
                             echo ""
                             read -p "  Are you sure? This will remove the container and image. [y/N] " _mtp_rm < /dev/tty || true
                             if [[ "$_mtp_rm" =~ ^[Yy]$ ]]; then
-                                MTPROXY_ENABLED="false"
                                 stop_mtproxy_container
-                                docker rm -f "$MTPROXY_CONTAINER" 2>/dev/null || true
-                                docker rmi "$MTPROXY_IMAGE" 2>/dev/null || true
+                                docker rm -f "$MTPROXY_CONTAINER" &>/dev/null || true
+                                docker rmi "$MTPROXY_IMAGE" &>/dev/null || true
+                                MTPROXY_ENABLED="false"
                                 rm -rf "$INSTALL_DIR/mtproxy" 2>/dev/null || true
                                 MTPROXY_SECRET=""
                                 save_settings
@@ -9667,7 +9452,6 @@ show_mtproxy_menu() {
                                     echo -e "${RED}✗ Failed${NC}"
                                 fi
                             fi
-                            read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
                             ;;
                     esac
                 else
@@ -9691,7 +9475,7 @@ show_mtproxy_menu() {
                             2) MTPROXY_DOMAIN="google.com" ;;
                             3)
                                 read -p "  Enter domain: " _mtp_cdom < /dev/tty || true
-                                MTPROXY_DOMAIN="${_mtp_cdom:-cloudflare.com}"
+                                set_mtproxy_domain "$_mtp_cdom" || { MTPROXY_DOMAIN="cloudflare.com"; log_warn "Using cloudflare.com"; }
                                 ;;
                             *) MTPROXY_DOMAIN="cloudflare.com" ;;
                         esac
@@ -9699,18 +9483,8 @@ show_mtproxy_menu() {
                         echo -e "  ${DIM}MTProxy uses host networking. Choose an available port.${NC}"
                         echo -e "  ${DIM}Common choices: 443, 8443, 8080, 9443${NC}"
                         read -p "  Port [8443]: " _mtp_port < /dev/tty || true
-                        _mtp_port="${_mtp_port:-8443}"
-                        if [[ "$_mtp_port" =~ ^[0-9]+$ ]]; then
-                            if ss -tln 2>/dev/null | grep -q ":${_mtp_port} " || netstat -tln 2>/dev/null | grep -q ":${_mtp_port} "; then
-                                log_warn "Port ${_mtp_port} appears to be in use. Trying anyway..."
-                            fi
-                            MTPROXY_PORT="$_mtp_port"
-                        else
-                            MTPROXY_PORT=8443
-                        fi
-                        MTPROXY_SECRET=""
-                        save_settings
-                        run_mtproxy_container
+                        set_mtproxy_port "${_mtp_port:-8443}" || { MTPROXY_PORT=8443; log_warn "Using port 8443"; }
+                        save_settings && run_mtproxy_container && show_mtproxy_qr
                     fi
                 fi
                 read -n 1 -s -r -p "  Press any key to continue..." < /dev/tty
@@ -9721,28 +9495,47 @@ show_mtproxy_menu() {
 #═══════════════════════════════════════════════════════════════════════
 
 cli_main() {
-    load_settings
-
     case "${1:-}" in
+        version|--version|-v) show_version; return ;;
+        help) show_help; return ;;
+    esac
+    check_root
+    case "${1:-}" in
+        # These must also work when the settings are missing or broken
+        uninstall|doctor) load_settings || true ;;
+        *)
+            if [ ! -f "$INSTALL_DIR/settings.conf" ]; then
+                log_error "Torware is not installed. Install it with: sudo bash torware.sh"
+                return 1
+            fi
+            # Never go on with default settings: that would replace the real setup
+            load_settings || return 1
+            ;;
+    esac
+    # Tools for the features below; a box may have lost them since the installation
+    if [ "$1" != "uninstall" ] && ! command -v docker &>/dev/null; then
+        log_error "Docker is not installed. Reinstall it, or run: sudo bash torware.sh --force"
+        [ "$1" = "doctor" ] || return 1
+    fi
+
+    case "$1" in
         start)
-            start_relay
-            [ "$SNOWFLAKE_ENABLED" = "true" ] && start_snowflake_container
-            [ "$UNBOUNDED_ENABLED" = "true" ] && start_unbounded_container
-            [ "$MTPROXY_ENABLED" = "true" ] && start_mtproxy_container
+            wait_for_docker || { log_error "Docker does not respond"; return 1; }
+            start_all; local rc=$?
+            start_background_scripts
+            return $rc
             ;;
         stop)
-            stop_relay
-            if [ "$RELAY_TYPE" = "none" ]; then
-                stop_snowflake_container
-                stop_unbounded_container
-                stop_mtproxy_container
-            fi
+            stop_all
             ;;
         restart)
-            restart_relay
-            [ "$SNOWFLAKE_ENABLED" = "true" ] && restart_snowflake_container
-            [ "$UNBOUNDED_ENABLED" = "true" ] && restart_unbounded_container
-            [ "$MTPROXY_ENABLED" = "true" ] && restart_mtproxy_container
+            restart_all
+            ;;
+        update)
+            update_torware
+            ;;
+        _post_update)
+            apply_update
             ;;
         status)
             show_status
@@ -9816,20 +9609,17 @@ cli_main() {
                 echo -e "  Enable via 'torware menu' > Unbounded option"
             fi
             ;;
+        webtunnel)
+            show_webtunnel_menu
+            ;;
+        reachable)
+            check_reachable
+            ;;
         mtproxy)
             show_mtproxy_menu
             ;;
-        version|--version|-v)
-            show_version
-            ;;
         uninstall)
             uninstall
-            ;;
-        help|--help|-h)
-            show_help
-            ;;
-        *)
-            show_help
             ;;
     esac
 }
@@ -9838,21 +9628,13 @@ cli_main() {
 # Main Installer
 #═══════════════════════════════════════════════════════════════════════
 
-show_usage() {
-    echo "Usage: $0 [--force]"
-    echo ""
-    echo "Options:"
-    echo "  --force    Force reinstall even if already installed"
-    echo "  --help     Show this help message"
-}
-
 main() {
     # Parse arguments — extract flags first, then dispatch commands
     local _args=()
     for _arg in "$@"; do
         case "$_arg" in
             --force) FORCE_REINSTALL=true ;;
-            --help|-h) show_usage; exit 0 ;;
+            --help|-h) show_help; exit 0 ;;
             *) _args+=("$_arg") ;;
         esac
     done
@@ -9860,11 +9642,23 @@ main() {
     # Dispatch CLI commands if any non-flag args remain
     if [ ${#_args[@]} -gt 0 ]; then
         case "${_args[0]}" in
-            start|stop|restart|status|dashboard|dash|stats|peers|menu|logs|health|fingerprint|bridge-line|bridgeline|backup|restore|snowflake|unbounded|mtproxy|version|--version|-v|uninstall|help)
+            start|stop|restart|status|dashboard|dash|stats|peers|menu|logs|health|fingerprint|bridge-line|bridgeline|backup|restore|snowflake|unbounded|webtunnel|reachable|mtproxy|version|--version|-v|uninstall|help|doctor|graphs|graph|bandwidth|update|_post_update)
                 cli_main "${_args[@]}"
                 exit $?
                 ;;
+            *)
+                log_error "Unknown command: ${_args[0]}"
+                show_help
+                exit 1
+                ;;
         esac
+    fi
+
+    # "torware" without a command opens the menu
+    if [ "$FORCE_REINSTALL" != "true" ] && [ -f "$INSTALL_DIR/settings.conf" ] && \
+        [ "$(readlink -f "$0" 2>/dev/null)" = "$(readlink -f "$INSTALL_DIR/torware" 2>/dev/null)" ]; then
+        cli_main menu
+        exit $?
     fi
 
     # If we get here, we're in installer mode
@@ -9891,50 +9685,12 @@ main() {
         case "$choice" in
             1)
                 echo -e "${CYAN}Opening management menu...${NC}"
-                create_management_script
+                [ -x "$INSTALL_DIR/torware" ] || create_management_script || exit 1
                 exec "$INSTALL_DIR/torware" menu
                 ;;
             2)
                 echo ""
-                log_info "Updating Torware script..."
-                create_management_script
-                log_success "Torware script updated."
-                echo ""
-                # Update Docker images for running relay containers
-                load_settings 2>/dev/null || true
-                local _updated_images=0
-                local _needs_restart=""
-                for _ui in $(seq 1 ${CONTAINER_COUNT:-1}); do
-                    local _uimg=$(get_docker_image $_ui)
-                    local _ucname=$(get_container_name $_ui)
-                    log_info "Pulling latest image for container $_ui (${_uimg})..."
-                    if docker pull "$_uimg" 2>/dev/null | grep -q "Downloaded newer image\|Pull complete"; then
-                        _updated_images=$((_updated_images + 1))
-                        _needs_restart="${_needs_restart} ${_ui}"
-                    fi
-                done
-                # Pull Snowflake image if enabled
-                if [ "${SNOWFLAKE_ENABLED:-false}" = "true" ]; then
-                    log_info "Pulling latest Snowflake image..."
-                    docker pull "$SNOWFLAKE_IMAGE" 2>/dev/null || true
-                fi
-                if [ "$_updated_images" -gt 0 ]; then
-                    echo ""
-                    log_success "New Docker images pulled. Recreating containers..."
-                    for _ri in $_needs_restart; do
-                        local _rcname=$(get_container_name $_ri)
-                        if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q "^${_rcname}$"; then
-                            docker stop --timeout 30 "$_rcname" 2>/dev/null || true
-                            docker rm "$_rcname" 2>/dev/null || true
-                            run_relay_container $_ri
-                            log_success "Container $_ri (${_rcname}) recreated with new image."
-                        fi
-                    done
-                else
-                    log_success "Docker images are already up to date."
-                fi
-                echo ""
-                echo -e "  ${DIM}New features available in the management menu.${NC}"
+                update_torware || exit 1
                 echo ""
                 read -n 1 -s -r -p "  Press any key to open the menu..." < /dev/tty
                 exec "$INSTALL_DIR/torware" menu
@@ -9942,8 +9698,10 @@ main() {
             3)
                 echo ""
                 log_info "Starting fresh reinstall..."
+                log_info "Relay identities, backups, Telegram settings and statistics are kept."
                 ;;
             4)
+                load_settings || true
                 uninstall
                 exit 0
                 ;;
@@ -9958,14 +9716,37 @@ main() {
         esac
     fi
 
+    # A reinstall keeps the Telegram bot and the MTProxy secret (its links stay valid)
+    local _old_settings=false
+    if [ -f "$INSTALL_DIR/settings.conf" ]; then
+        if load_settings; then
+            _old_settings=true
+        elif { : < /dev/tty; } 2>/dev/null; then
+            local _bad_copy="$INSTALL_DIR/settings.conf.bad-$(date '+%Y%m%d_%H%M%S')"
+            cp -p "$INSTALL_DIR/settings.conf" "$_bad_copy" || exit 1
+            log_warn "The old settings cannot be read. The Telegram bot and MTProxy must be set up again."
+            log_info "The old file was copied to $_bad_copy"
+        else
+            log_error "Nothing was changed. Fix the settings file, then run this again."
+            exit 1
+        fi
+    fi
+
     # Check dependencies
     log_info "Checking dependencies..."
     check_dependencies
 
     echo ""
 
-    # Interactive settings
-    prompt_relay_settings
+    # Interactive settings. Without a terminal nobody can answer: keep what is set, or use the defaults.
+    if { : < /dev/tty; } 2>/dev/null; then
+        prompt_relay_settings
+    elif [ "$_old_settings" = "true" ]; then
+        log_info "No terminal: the current settings are kept."
+    else
+        log_info "No terminal: installing with the default settings."
+        prompt_relay_settings 2> >(grep -v '/dev/tty' >&2)
+    fi
 
     echo ""
     echo -e "${CYAN}Starting installation...${NC}"
@@ -9990,47 +9771,46 @@ main() {
 
     echo ""
 
-    # Step 3: Start relay containers
-    log_info "Step 3/5: Starting Torware..."
-    # Clean up any existing containers (including Snowflake)
-    for i in $(seq 1 5); do
-        local cname=$(get_container_name $i)
-        docker stop --timeout 30 "$cname" 2>/dev/null || true
-        docker rm -f "$cname" 2>/dev/null || true
-    done
-    for _sfi in 1 2; do
-        local _sfn=$(get_snowflake_name $_sfi)
-        docker stop --timeout 10 "$_sfn" 2>/dev/null || true
-        docker rm -f "$_sfn" 2>/dev/null || true
-    done
-    run_all_containers
-
-    echo ""
-
-    # Step 4: Save settings and auto-start
-    log_info "Step 4/5: Setting up auto-start & tracker..."
+    # Step 3: Save settings and create the management CLI. Before the start, so that
+    # a failed start leaves an installation that can be repaired.
+    log_info "Step 3/5: Saving settings..."
     if ! save_settings; then
         log_error "Failed to save settings."
         exit 1
     fi
-    setup_autostart
-    setup_tracker_service 2>/dev/null || true
+    mkdir -p "$STATS_DIR"
+    create_management_script || log_warn "The 'torware' command is missing. Run this installer again to add it."
 
     echo ""
 
-    # Step 5: Create management CLI
-    log_info "Step 5/5: Creating management script..."
-    create_management_script
+    # Step 4: Start relay containers
+    log_info "Step 4/5: Starting Torware..."
+    local _started=true
+    run_all_containers || _started=false
 
-    # Create stats directory
-    mkdir -p "$STATS_DIR"
+    echo ""
 
+    # Step 5: Auto-start, tracker and Telegram bot
+    log_info "Step 5/5: Setting up auto-start & tracker..."
+    setup_autostart
+    refresh_services || true
+
+    if [ "$_started" != "true" ]; then
+        echo ""
+        log_error "Torware is installed, but not everything started. See the messages above."
+        log_info "Fix the problem, then run: sudo torware start"
+        log_info "To find out more: sudo torware doctor"
+        exit 1
+    fi
     print_summary
 
-    read -p "Open management menu now? [Y/n] " open_menu < /dev/tty || true
-    if [[ ! "$open_menu" =~ ^[Nn]$ ]]; then
+    local open_menu=""
+    printf 'Open management menu now? [Y/n] '
+    { read -r open_menu < /dev/tty; } 2>/dev/null || open_menu="n"
+    if [[ ! "$open_menu" =~ ^[Nn]$ ]] && [ -x "$INSTALL_DIR/torware" ]; then
         "$INSTALL_DIR/torware" menu
     fi
 }
 
-main "$@"
+# One line, so that bash has read all of it before an update replaces this file
+main "$@"; exit $?

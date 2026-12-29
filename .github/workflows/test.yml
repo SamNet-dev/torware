@@ -1,0 +1,63 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Every Monday: a new Docker image or Linux version can break things too
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  script:
+    name: Script check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash -n torware.sh
+      - run: shellcheck --version && shellcheck -S error torware.sh tests/*.sh
+
+  unit:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:24.04", prepare: "true" }
+          - { image: "debian:12", prepare: "true" }
+          - { image: "fedora:latest", prepare: "true" }
+          - { image: "rockylinux:9", prepare: "true" }
+          - { image: "archlinux:latest", prepare: "true" }
+          - { image: "opensuse/leap:15.6", prepare: "zypper -q install -y gawk" }
+          - { image: "alpine:latest", prepare: "apk add -q bash" }
+          # Bash 4.2, the oldest that Torware supports
+          - { image: "centos:7", prepare: "true" }
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker run --rm --network ${{ matrix.prepare == 'true' && 'none' || 'bridge' }} -v "$PWD:/src:ro" ${{ matrix.image }} sh -c '${{ matrix.prepare }} && bash --version | head -1 && bash /src/tests/unit.sh'
+
+  images:
+    name: Configuration in the Docker images
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash tests/images.sh
+
+  install:
+    name: Install, use, remove
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo TORWARE_TEST=yes bash tests/install.sh
